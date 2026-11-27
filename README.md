@@ -40,30 +40,37 @@ from where it left off in just a few seconds without reloading models from scrat
 
 ### Overview
 
-AIRuntime pause and resume extends the snapshot and restore path that sandboxes
-already run in production, rather than introducing a new one. Three existing
-components carry most of the work:
+For AIRuntime pause and resume, we reuse the existing snapshot reconciler and
+extend it to handle GPU suspension and detachment. Checkpoints are streamed
+directly to S3 object storage, eliminating node affinity and enabling paused
+runtimes to restore on any available, compatible GPU across the region.
 
-- **SnapshotJob and SnapshotJobReconciler** capture the checkpoint on the GPU node,
-  upload it to object storage, and roll the runtime back if the capture fails. The
-  same reconciler also restores the GPU state after a resume.
-- **BuildDescriptor** records, at capture time, everything a restore must match: the
-  pod's shape, the runtime version and, new in this design, the GPU model, driver
-  version and GPU count. It is checked before every resume.
-- **Checkpoint CSI driver** delivers the checkpoint to the restored pod on the target
-  node, from the node's local copy or from object storage, and verifies it before the
-  container starts.
+The architecture is structured around three core components:
 
-The new work is GPU-specific. Before the checkpoint is taken, the GPU state of every
-process is suspended with NVIDIA `cuda-checkpoint`. This detaches the workload from
-the physical GPU card, so the checkpoint can be restored on any available GPU of the
-same model. For vLLM, the model weights and KV cache are first moved out of GPU
-memory, which keeps the checkpoint small.
+- **SnapshotJob and SnapshotJobReconciler** execute the checkpoint capture and
+  restore. On pause, the reconciler suspends GPU processes with `cuda-checkpoint`,
+  takes the container checkpoint via `runsc`, uploads the archive to S3 object
+  storage, and rolls back if any step fails. On resume, it restores the GPU state
+  onto the newly allocated card.
+- **BuildDescriptor** records the exact configuration under which the snapshot
+  was captured: GPU model, driver version, GPU count, container resources
+  (CPU/memory), and runtime version. On resume, it ensures the workload is
+  restored into an identical environment, preventing hardware mismatches and
+  runtime failures.
+- **Checkpoint CSI driver** downloads the checkpoint from S3 object storage
+  and mounts it to the restored pod on the assigned node before the container starts.
 
-The control plane is airuntime-service, which owns the API, eligibility, GPU
-reservation, checkpoint records and billing events. The data plane is the
-airuntime-operator, which manages the pod and creates SnapshotJobs, and the
-SnapshotJobReconciler and CSI driver on each GPU node.
+Before taking the checkpoint, NVIDIA `cuda-checkpoint` suspends active CUDA
+processes and copies GPU memory into host RAM. This closes open GPU driver
+handles, allowing the runtime to resume on any available GPU of the same model.
+
+The platform supports two snapshot strategies:
+- **Full Snapshot:** Captures the complete GPU memory into the checkpoint. This
+  serves as the default for standard workloads (e.g., PyTorch training, Triton)
+  without requiring application-level modifications.
+- **Light Snapshot:** Optimizes vLLM workloads by saving the KV cache to Redis and
+  putting the engine to sleep. Excluding model weights from the checkpoint keeps
+  the archive small, and weights are reloaded upon resume.
 
 ```mermaid
 flowchart LR
@@ -95,8 +102,8 @@ A runtime is pausable only when all of the following hold:
 - **Runtime.** It runs on gVisor (`runsc`) with nvproxy, as a Pod, since only gVisor
   can checkpoint the container.
 - **Image.** Its template version is on the pause allowlist. For vLLM, the template
-  must run in eager mode, expose its control API and support offloading the weights
-  and KV cache.
+  must run in eager mode, with its developer control API and sleep mode enabled,
+  and with KV-cache offload to Redis configured.
 - **Plan.** It is on an on-demand plan.
 - **Storage.** Its network volume is attached to this runtime only, because a shared
   volume could change while it is paused.
@@ -111,77 +118,190 @@ them again on the node before it touches the workload.
 
 ### Pause flow
 
-A pause moves through four components: airuntime-service accepts the request, the
-airuntime-operator prepares the pod, the SnapshotJobReconciler takes the checkpoint,
-and the operator and service complete the pause.
+#### Responsibilities
 
-**1. Request (airuntime-service).** The user clicks **Pause** in the console, which
-calls `POST .../airuntimes/{airuntime_id}/pause`. airuntime-service verifies the
-caller's permission, confirms the runtime is `Running` and stored as `pausable`, and
-moves it to `Pausing` with a conditional update, so two concurrent requests cannot
-both start a pause. It creates a checkpoint record, writes an audit entry, sets
-`spec.paused` on the runtime's AIRuntime custom resource and returns `202`.
+A pause involves four platform components and, for vLLM, the inference engine
+itself. Each has one clearly bounded responsibility:
 
-**2. Preparation (airuntime-operator).** The operator sees `spec.paused` and sets the
-pod's serving readiness condition to false. The pod is removed from the Service
-endpoints, so no new connections reach it, while the Service and public IP are kept.
-The operator then creates a **SnapshotJob** for the pod. The job names the
-container, the node, the capture profile (`standard` or `vllm`), the vLLM control
-endpoint and the pause deadline. This is the same resource a sandbox pause creates;
-the profile and deadline are new optional fields.
+- **airuntime-service** (control plane) accepts the pause request, validates it,
+  records the pause, and on completion releases the GPU reservation and switches
+  billing. It never talks to the node directly; it only sets `spec.paused` on the
+  AIRuntime custom resource.
+- **airuntime-operator** (data plane, per region) reacts to `spec.paused`. It takes
+  the pod out of service, creates the SnapshotJob with the runtime's capture profile,
+  and when the job finishes either deletes the pod and releases the GPU, or returns
+  the pod to service.
+- **SnapshotJobReconciler** (on every GPU node) executes the SnapshotJob for its
+  node. It performs every step that touches the workload, following the capture
+  profile: the vLLM quiesce and sleep, the GPU suspend, the freeze, the checkpoint,
+  the upload, the BuildDescriptor, and the rollback if anything fails.
+- **vLLM engine** (light snapshot only) exposes its developer control API, which the
+  reconciler calls to stop serving, offload the KV cache and release its GPU memory.
+- **Storage.** Object storage (Ceph RGW) holds the checkpoint. Redis holds the vLLM
+  KV cache. The node's local disk holds a local copy of the checkpoint.
 
-**3. Capture (SnapshotJobReconciler).** The SnapshotJobReconciler on the pod's node
-picks up the job and runs the capture in order:
+#### Capture approaches
 
-1. **Pre-check.** It confirms that the pod has memory headroom for the GPU memory,
-   that the node has free memory and scratch disk, and that the estimated checkpoint
-   fits the size budget. If not, the pause is refused before the workload is touched.
-2. **Quiesce (vLLM only).** It pauses the engine through its control API. In-flight
-   requests finish within the drain timeout (default 60 seconds) and the engine stops
-   scheduling.
-3. **Offload (vLLM only).** It releases the model weights from the GPU; they stay in
-   the node's local model cache and are copied once to object storage if not already
-   there, so another node can be pre-warmed on resume. It saves the KV cache to
-   Redis.
-4. **Suspend GPU state.** It runs `cuda-checkpoint` on every process that holds a GPU
-   context. Each process's GPU memory is copied into its host memory and its handles
-   to the GPU card are closed, so the container no longer depends on that card.
-5. **Freeze.** It freezes the container. The container stays frozen until the pod is
-   deleted, so nothing writes to the volume after this point.
-6. **Checkpoint.** It writes the container's state, which now includes the GPU memory,
-   with `runsc checkpoint`, through the same checkpoint step sandboxes use.
-7. **Upload.** The existing snapshot store compresses the checkpoint, uploads it to
-   the `airuntime-snapshots` bucket and verifies its checksum. A local copy stays on
-   the node for a faster resume on the same node.
-8. **Record.** It writes the **BuildDescriptor** for the checkpoint, including the GPU
-   model, driver version, GPU count, capture profile and, for vLLM, the weights
-   digest, and marks the job `Ready` with the checkpoint's location, size and
-   checksum.
+There are two ways to capture a runtime. The platform chooses one per runtime, from
+the template and where the model weights come from, and records it as the runtime's
+capture profile. The customer does not choose.
 
-**4. Completion (airuntime-operator and airuntime-service).** When the job is
-`Ready`, the operator deletes the pod and its GPU claim, keeping the Service and IP,
-and reports the runtime as `Paused`. airuntime-service copies the job's result,
-including the BuildDescriptor, into the checkpoint record, releases the GPU
-reservation, moves the runtime to `Paused` and sends `PAUSE` to billing, which stops
-compute billing and starts checkpoint storage billing.
+| | Full snapshot (`standard`) | Light snapshot (`vllm`) |
+|---|---|---|
+| Used for | every allowlisted template: PyTorch, TensorFlow, Triton, Jupyter, Ubuntu-based, and vLLM when its weights cannot be reloaded | vLLM whose weights can be reloaded: catalog models from the aimodels-service regional cache, or models stored on the runtime's own volume |
+| What the checkpoint holds | the whole GPU memory, including weights and KV cache | only the small GPU state left after the engine sleeps |
+| Template changes | none | eager mode, developer control API, sleep mode, KV-cache offload to Redis |
 
-**Volume consistency.** A checkpoint taken while the workload keeps writing to its
-volume leaves the volume newer than the saved memory, which is the drift seen in
-PR #2409. The freeze in step 5 prevents this: nothing in the container writes to the
-volume after its memory is saved, and the pod is deleted only after the upload
-succeeds. Only volumes attached to this runtime alone are eligible, and the volume
-cannot be attached elsewhere while the runtime is paused. The restored pod mounts the
-same volume; nothing is cloned.
+**Full snapshot (standard templates).** This is the default and works for any
+workload without changes to the template. The whole GPU memory is captured:
 
-**Timeout and rollback.** The capture has a deadline. If any step fails or the
-deadline passes, the SnapshotJobReconciler undoes its work in reverse order: it
-unfreezes the container, restores the GPU state onto the same GPU and, for vLLM,
-reloads the weights and KV cache and resumes the engine. It removes the partial
-upload and marks the job `Failed`. The operator puts the pod back into service, and
-the runtime remains `Running` on the same GPU with its state intact and the reason
-recorded. Billing is unchanged. If the node agent restarts mid-capture, the
-reconciler's existing interrupted-capture handling runs the same rollback first, so a
-runtime is never left frozen.
+1. **Wait for GPU work.** The pod is already out of the Service, so no new requests
+   arrive. The GPU suspend in the next step waits for running GPU work to finish.
+2. **Suspend GPU state.** `cuda-checkpoint` locks and checkpoints every process that
+   holds a GPU context, including multi-process servers such as Triton. All of each
+   process's GPU memory, including model weights, is copied into its host memory and
+   its handles to the GPU card are closed.
+3. **Freeze and checkpoint.** The container is frozen and written with
+   `runsc checkpoint`. The checkpoint holds the whole workload, including the weights.
+4. **Upload.** The checkpoint is compressed, uploaded and verified.
+
+On resume, `runsc restore` restores the container, and `cuda-checkpoint` restores and
+unlocks each process on the new GPU, copying the GPU memory back. The workload
+continues exactly where it stopped; nothing is reloaded. Because the whole GPU memory
+is in the checkpoint, these runtimes need the most pod memory and produce the largest
+checkpoints, which is what the memory and size eligibility rules guard.
+
+**Light snapshot (vLLM).** A vLLM runtime's GPU memory is almost entirely model
+weights and KV cache. When the weights can be reloaded from outside the checkpoint,
+both are moved out of GPU memory first, and only the small remaining state is
+captured:
+
+1. **Pause the engine.** The reconciler calls vLLM `/pause`. The engine stops
+   accepting new requests, completes the requests in flight within the drain timeout
+   (default 60 seconds), and stops scheduling. Pausing through vLLM also makes the
+   API server and engine processes safe to checkpoint together.
+2. **Offload the KV cache to Redis.** The KV cache is written to the region's Redis
+   under a key owned by this runtime and checkpoint, so it can be restored on any
+   node.
+3. **Put the engine to sleep.** The reconciler calls vLLM `/sleep?level=2`, which
+   discards the weights and the KV cache from GPU memory. The engine process stays
+   alive with only a small amount of GPU memory in use.
+4. **Capture the residual state.** The full-snapshot steps then run (GPU suspend,
+   freeze, checkpoint, upload) on a container whose GPU memory is now small, so the
+   checkpoint, the memory needed and the upload time all shrink.
+
+On resume, after `runsc restore` and the `cuda-checkpoint` restore, the reconciler
+brings the engine back in a fixed order:
+
+1. `/wake_up?tags=weights` reallocates GPU memory for the weights.
+2. `/collective_rpc` with `reload_weights` loads the weights into that memory, from
+   the node's model cache (catalog models) or from the runtime's volume (customer
+   models). This step is required: after a level 2 sleep, waking the weights only
+   maps the memory back, and without the reload the model produces garbage.
+3. `/wake_up?tags=kv_cache` reallocates the KV cache, which is then filled from Redis.
+4. `/resume` returns the engine to serving.
+
+A vLLM runtime whose weights come from anywhere else uses the full snapshot instead,
+still with `/pause` before the capture and `/resume` after it.
+
+#### Steps
+
+**airuntime-service: accept the request**
+
+1. The user clicks **Pause** in the console, which calls
+   `POST .../airuntimes/{airuntime_id}/pause`.
+2. The service verifies the caller's permission and loads the runtime.
+3. It confirms the runtime is `Running` and stored as `pausable`; otherwise it returns
+   `400 invalid_status` or `400 airuntime_not_pausable` with the reason.
+4. It moves the runtime to `Pausing` with a conditional update, so two concurrent
+   requests cannot both start a pause.
+5. It creates the checkpoint record, writes the audit entry, sets `spec.paused` on the
+   AIRuntime resource, and returns `202`.
+
+**airuntime-operator: prepare the pod**
+
+6. It sees `spec.paused` and sets the pod's serving readiness condition to false. The
+   pod leaves the Service endpoints, so no new connections reach it. The Service and
+   public IP are kept, so the endpoint URL is unchanged.
+7. It creates a **SnapshotJob** on the pod's node with the container, the capture
+   profile (`standard` or `vllm`), the vLLM control endpoint and the pause deadline.
+   This is the same SnapshotJob resource a sandbox pause creates; the profile, control
+   endpoint and deadline are new optional fields, so sandbox jobs are unaffected.
+
+   The pod being paused already carries the **restore-gate volume** of the checkpoint
+   CSI driver. The operator adds it to every pausable pod when the pod is created,
+   because gVisor requires the restored pod to have exactly the same mounts as the pod
+   that was checkpointed. While the pod runs, the gate is mounted but unused.
+
+**SnapshotJobReconciler: capture on the node**
+
+8. **Pre-check.** It confirms the pod has memory headroom for the GPU memory, the node
+   has free memory and scratch disk, and the estimated checkpoint fits the size
+   budget. If not, it fails the job before touching the workload.
+9. **Light snapshot only.** It pauses vLLM with `/pause`, writes the KV cache to
+   Redis and puts the engine to sleep with `/sleep?level=2`. A full snapshot skips
+   this step.
+10. **Suspend GPU state.** It runs `cuda-checkpoint` on every process that holds a GPU
+    context. Each process's GPU memory (all of it for a full snapshot, the small
+    remainder for a light snapshot) is copied into its host memory and its
+    handles to the GPU card are closed, so the container no longer depends on that
+    card.
+11. **Freeze.** It freezes the container, which stays frozen until the pod is deleted,
+    so nothing writes to the volume after this point.
+12. **Checkpoint.** It writes the container's state with `runsc checkpoint`, through
+    the same checkpoint step sandboxes use.
+13. **Upload.** The snapshot store compresses the checkpoint, uploads it to the
+    `airuntime-snapshots` bucket and verifies its checksum. A local copy stays on the
+    node for a faster resume on the same node.
+14. **Record the BuildDescriptor.** It writes the checkpoint's **BuildDescriptor**,
+    the record of everything a restore must match. This is the descriptor sandbox
+    restores already use, moved to a shared package so airuntime-service and the
+    airuntime-operator can read it. It holds:
+    - the pod's shape and its hash, the image digest, CPU, memory and command, and
+      the runtime class and `runsc` version, as for sandboxes;
+    - a new **GPU block**: the GPU model, driver version, GPU count and capture
+      profile, and for a light snapshot the weights source and the Redis key of the
+      KV cache.
+
+    It marks the job `Ready` with the checkpoint's location, size, checksum and
+    descriptor.
+
+**airuntime-operator: release the GPU**
+
+15. It sees the job `Ready`, deletes the pod and its GPU claim, keeps the Service and
+    IP, and reports the runtime as `Paused`.
+
+**airuntime-service: complete the pause**
+
+16. It copies the job's result, including the BuildDescriptor, into the
+    `airuntime_checkpoints` record, the same way aiagent-service mirrors sandbox
+    snapshot jobs. From this point the descriptor is the source of truth for every
+    later resume decision.
+17. It releases the GPU reservation in inventory and moves the runtime to `Paused`.
+18. It sends `PAUSE` to billing, which stops compute billing and starts checkpoint
+    storage billing, and writes the `paused` audit entry.
+
+#### Volume consistency
+
+A checkpoint taken while the workload keeps writing to its volume leaves the volume
+newer than the saved memory, which is the drift seen in PR #2409. The freeze in step
+11 prevents this: nothing in the container writes to the volume after its memory is
+saved, and the pod is deleted only after the upload succeeds. Only volumes attached
+to this runtime alone are eligible, and the volume cannot be attached elsewhere while
+the runtime is paused. The restored pod mounts the same volume; nothing is cloned.
+
+#### Timeout and rollback
+
+The capture has a deadline. If any step fails or the deadline passes, the
+SnapshotJobReconciler undoes its work in reverse order: it unfreezes the container,
+restores the GPU state onto the same GPU and, for a light snapshot, wakes the engine
+and reloads its weights and KV cache in the same order as a resume, then calls
+`/resume`. It removes the
+partial upload and the Redis keys, and marks the job `Failed`. The operator returns
+the pod to service, and airuntime-service keeps the runtime `Running` on the same GPU
+with the reason recorded. Billing is unchanged. If the node agent restarts
+mid-capture, the reconciler's existing interrupted-capture handling runs the same
+rollback first, so a runtime is never left frozen or asleep.
 
 ### Resume flow and scheduling
 
@@ -195,47 +315,79 @@ permission, confirms the runtime is `Paused` and checks that the organization ha
 funds.
 
 **2. Compatibility check (BuildDescriptor).** Before reserving anything, the service
-reads the checkpoint's **BuildDescriptor** from the checkpoint record. The
-descriptor's format and runtime version must still be supported, and at least one
-node in the region must have the recorded GPU model, driver version and `runsc`
-version. If not, the resume is refused with `400 checkpoint_incompatible` and the
-runtime stays `Paused`. This uses the descriptor's existing restorability checks,
-extended with the GPU block.
+reads the checkpoint's **BuildDescriptor** from the checkpoint record and runs the
+descriptor's existing restorability checks, extended with the GPU block:
+
+- the descriptor format and runtime class are still supported by this region;
+- at least one node in the region has the recorded GPU model, driver version and
+  `runsc` version, because GPU state cannot be restored under a different driver or
+  `runsc` build;
+- the recorded GPU count matches the runtime (one GPU at launch).
+
+If any check fails, the resume is refused with `400 checkpoint_incompatible` and the
+runtime stays `Paused`. An incompatible checkpoint is therefore refused at the
+request, never after a GPU is reserved or a checkpoint is downloaded.
 
 **3. Reservation (airuntime-service).** The service reserves a GPU through inventory,
-limited to nodes that match the descriptor's GPU model, driver and `runsc` version,
+limited to nodes that match the **BuildDescriptor**'s GPU model, driver and `runsc`
+version,
 and preferring the node the runtime was paused on. If no matching GPU is free, the
 resume is refused with `400 insufficient_resources` and nothing changes. Otherwise
 the service moves the runtime to `Resuming`, writes an audit entry, sets
 `spec.restore` on the AIRuntime resource with the checkpoint's location, checksum and
 descriptor, and returns `202`.
 
-**4. Weights pre-warm (SnapshotJobReconciler, vLLM only).** For vLLM, the weights are
-not in the checkpoint, so the target node must have them before the pod starts. The
-operator creates a pre-warm SnapshotJob on the reserved node. The
-SnapshotJobReconciler there checks the node's model cache for the weights digest from
-the descriptor. On the original node, or any node that already has them, the job
-completes immediately. Otherwise it downloads the weights from object storage and
-verifies them.
+**4. Weights pre-warm (SnapshotJobReconciler, light snapshot only).** A light
+snapshot does not contain the weights, so they must be available on the target node
+before the engine wakes. For a catalog model, the operator creates a pre-warm
+SnapshotJob on the reserved node, and the SnapshotJobReconciler there makes sure the
+node's model cache holds the weights recorded in the descriptor. On the original node,
+or any node that already has them, it completes immediately; otherwise it downloads
+them from the aimodels-service regional cache in object storage and verifies them.
+For a model stored on the runtime's volume, no pre-warm is needed, because the same
+volume is attached to the restored pod. A full snapshot skips this step.
 
-**5. Pod rebuild (airuntime-operator and BuildDescriptor).** The operator builds the
-pod from the runtime's spec, adds the restore gate and a node affinity for the
-reserved node, and compares the pod's shape with the shape in the **BuildDescriptor**.
-A mismatch fails the resume before the pod is created, instead of creating a pod that
-cannot be restored.
+**5. Pod rebuild (airuntime-operator, BuildDescriptor and restore gate).** The
+operator builds the pod from the runtime's spec and adds a node affinity for the
+reserved node. It then prepares the restore:
 
-**6. Checkpoint delivery (checkpoint CSI driver).** When the pod is scheduled, the
-kubelet asks the checkpoint CSI driver to publish the restore-gate volume before the
-container starts. The driver uses the node's local copy of the checkpoint if it has
-one, otherwise downloads it from object storage, verifies its checksum and places it
-in a directory scoped to the runtime's namespace. gVisor then restores the container
-from it with `runsc restore`.
+- **Restore gate.** It sets the pod's restore-gate volume, served by the checkpoint
+  CSI driver (`checkpoint.csi.neev.io`), to point at this checkpoint: the checkpoint
+  object, its checksum and a restore ID unique to this restore. It adds the restore
+  annotation that tells gVisor to start the container from a checkpoint rather than
+  from the image. Both carry the same restore ID, so the path the driver publishes to
+  and the path gVisor reads from always match. This reuses the sandbox restore gate
+  as is; the only change is that it targets the `airuntime` container instead of the
+  sandbox's `agent` container.
+- **Shape check.** It compares the rebuilt pod with the shape recorded in the
+  **BuildDescriptor**: image digest, CPU, memory, mounts and runtime class. A mismatch
+  fails the resume before the pod is created, instead of creating a pod that gVisor
+  cannot restore into.
+
+**6. Checkpoint delivery (checkpoint CSI driver).** When the pod is scheduled on the
+reserved node, the kubelet asks the checkpoint CSI driver to publish the restore-gate
+volume before the container starts. The driver:
+
+1. uses the node's local copy of the checkpoint if the pod landed on the node where
+   the runtime was paused;
+2. otherwise downloads the checkpoint from the `airuntime-snapshots` bucket;
+3. verifies it against the checksum in the gate volume, and fails the mount if it
+   does not match;
+4. places it in a scratch directory scoped to the runtime's namespace and restore ID,
+   so it is published only to a pod of the same runtime in the same namespace.
+
+The container then starts, and gVisor restores it from that directory with
+`runsc restore`. When the pod is later deleted, the driver removes the directory. The
+driver itself is used unchanged from sandboxes.
 
 **7. GPU restore (SnapshotJobReconciler).** The operator creates a restore SnapshotJob.
 The SnapshotJobReconciler restores the GPU state of each recorded process onto the
-newly allocated GPU with `cuda-checkpoint`, and the processes continue. For vLLM, it
-reloads the weights from the node's cache and the KV cache from Redis, and resumes
-the engine through its control API.
+newly allocated GPU with `cuda-checkpoint`, and the processes continue. For a full
+snapshot, this completes the restore: the GPU memory, weights included, is back
+exactly as it was. For a light snapshot, the reconciler then wakes the engine in the
+order described under Capture approaches: `/wake_up?tags=weights`, `reload_weights`,
+`/wake_up?tags=kv_cache` filled from Redis, and `/resume`. The Redis keys are deleted
+once the engine is serving.
 
 **8. Return to service (airuntime-operator and airuntime-service).** When the
 template's readiness check passes, the operator sets the serving condition to true,
@@ -329,7 +481,7 @@ the new one is stored. A checkpoint is kept for as long as the runtime is paused
 with no expiry, and is deleted 30 minutes after a successful resume, which leaves
 room to recover if the workload fails right after resuming. The node's local copy is
 removed after 24 hours or when the node's disk fills. When the runtime is deleted,
-its checkpoint, its local copy and, for vLLM, its KV cache and stored weights are
+its checkpoint, its local copy and, for a light snapshot, its KV cache in Redis are
 deleted with it.
 
 A checkpoint does not survive a change of driver or `runsc` version and cannot be
@@ -341,6 +493,12 @@ resumed. An alert warns when a planned upgrade would leave a checkpoint without 
 compatible node.
 
 ### Reuse of the sandbox snapshot path
+
+The pause and resume flows above reuse three components that sandboxes already run in
+production: the SnapshotJob and SnapshotJobReconciler, the BuildDescriptor, and the
+checkpoint CSI driver with its restore gate. The BuildDescriptor and the CSI driver
+are described where they are used, in the pause and resume flows. This section
+summarises the changes to the SnapshotJob and its reconciler.
 
 #### SnapshotJob and SnapshotJobReconciler
 
@@ -357,49 +515,15 @@ new `airuntime_checkpoints` table in the same way aiagent-service does for sandb
 The job gains a few optional fields: a capture profile (`standard` or `vllm`), the
 vLLM control endpoint, a deadline, and the list of GPU processes to restore. A job
 without them behaves exactly as today, so sandbox pauses are unaffected. The
-reconciler gains the GPU steps around its existing checkpoint call (vLLM offload,
+reconciler gains the GPU steps around its existing checkpoint call (vLLM quiesce and sleep,
 `cuda-checkpoint`, freeze, rollback), a restore mode that runs `cuda-checkpoint`
 restore after `runsc restore`, and a pre-warm mode for vLLM weights.
-
-#### BuildDescriptor
-
-The BuildDescriptor is the record, taken at capture time, of what the restored pod
-must match: the pod's shape and its hash, the runtime class and version, and the pod's
-CPU, memory, image digest and command. Sandbox restores already use it to refuse a
-restore that would not match, through its existing restorability checks.
-
-AIRuntime uses the same descriptor and the same checks. It is moved to a shared
-package so that airuntime-service and airuntime-operator can use it, with aliases so
-sandbox code does not change. It gains one optional GPU block that records the GPU
-model, driver version, GPU count and capture profile, and for vLLM the digest of the
-model weights. The reconciler writes the descriptor at capture. airuntime-service
-reads it at resume to decide whether the checkpoint can be restored in the region and
-which nodes match. The operator compares it with the rebuilt pod before creating it.
-A sandbox descriptor has no GPU block and is read exactly as before.
-
-#### Checkpoint CSI driver and restore gate
-
-A restored pod carries a small CSI volume, the restore gate, served by the checkpoint
-CSI driver (`checkpoint.csi.neev.io`). The volume names the checkpoint object, its
-checksum and a restore ID unique to this restore. Before the container starts, the
-kubelet asks the driver to publish the volume. The driver uses the node's local copy
-of the checkpoint if it has one, otherwise downloads it from object storage, verifies
-its checksum and places it in a scratch directory under the runtime's namespace.
-gVisor reads the checkpoint from that path through the restore annotation on the pod.
-When the pod is torn down, the driver removes the directory. A checkpoint is
-published only to a pod of the same runtime in the same namespace.
-
-AIRuntime uses the driver unchanged. The only change is that the gate helpers take
-the name of the container to restore, which is `airuntime` instead of the sandbox's
-`agent`. The gate volume is also added to every pausable AIRuntime pod when it is
-created, because a restored pod must have the same set of mounts as the pod that was
-checkpointed.
 
 #### What is GPU-specific
 
 The GPU-specific parts are the `cuda-checkpoint` steps before the checkpoint and after
 the restore, the freeze until pod deletion, the rollback that restores GPU state onto
-the same GPU, the vLLM offload and pre-warm of weights, the GPU block in the
+the same GPU, the light snapshot for vLLM with its weights pre-warm, the GPU block in the
 descriptor, GPU-aware placement on resume, and the pause and resume API, eligibility
 and storage billing on the control plane.
 
@@ -501,7 +625,7 @@ Each known limitation is either handled by the design or excluded at launch.
    `cuda-checkpoint` tool on pausable pods, and the vLLM template changes. Done when a
    new runtime serves with the condition true and stops receiving traffic when it is
    false.
-4. **Capture in the SnapshotJobReconciler.** GPU capture, vLLM offload, freeze and
+4. **Capture in the SnapshotJobReconciler.** GPU capture, full and light snapshot, freeze and
    rollback. Done when a standard and a vLLM runtime are captured in staging and a
    fault at every step leaves the runtime running on its GPU.
 5. **Restore in the SnapshotJobReconciler.** GPU restore, vLLM reload and weights
@@ -527,8 +651,8 @@ cost of extra pod memory during the pause. Restoring only on the same GPU model,
 driver and `runsc` version keeps restores reliable, but a resume can be refused when
 that model is busy.
 
-The vLLM offload makes checkpoints much smaller and faster, but adds a dependency on
-Redis and the stored weights, and a resume on a new node waits for the weights to be
+The light snapshot makes vLLM checkpoints much smaller and faster, but adds a
+dependency on Redis and on the weights source, and a resume on a new node waits for the weights to be
 pre-warmed. Eager mode makes vLLM restorable at some cost in throughput. Having no
 resume queue at launch keeps behaviour simple, but the customer retries when no GPU is
 free. Having no expiry while paused means saved state is never lost to a timer, but
@@ -546,7 +670,6 @@ behaviour.
   the checkpoint? (platform, by test before GA)
 - How much Redis capacity is needed for paused vLLM KV caches, and should it be
   persisted to survive a Redis restart? (infrastructure)
-- Are stored vLLM weights billed as checkpoint storage? (billing)
 - What is the timeline for the snapshot network upgrade? (infrastructure)
 
 ## Rejected approaches
@@ -563,9 +686,11 @@ behaviour.
 - **Cloning the volume instead of freezing.** A live checkpoint with a clone is the
   drift PR #2409 hit.
 - **A new capture agent and resource for AIRuntime, or a separate descriptor.** Both
-  would duplicate the SnapshotJob, reconciler and BuildDescriptor that already run in
-  production for sandboxes.
-- **vLLM sleep mode instead of offload.** It leaves most weights on the GPU, so the
-  GPU cannot be released.
+  would duplicate the SnapshotJob, reconciler and BuildDescriptor already implemented
+  for sandboxes.
+- **vLLM sleep level 1 (weights kept in host memory).** The weights would be copied
+  into the pod's memory and end up inside the checkpoint, so it would be as large as
+  without offload. Level 2 is used instead, with the weights reloaded through
+  `reload_weights` after waking.
 - **Keeping vLLM weights and KV cache in the checkpoint.** They make up most of the
   GPU memory, so the checkpoint and the upload would be several times larger.
