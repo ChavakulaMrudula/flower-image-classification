@@ -38,22 +38,30 @@ from where it left off in just a few seconds without reloading models from scrat
 
 ## Design overview
 
-Pause and resume are built on the snapshot and restore path that sandboxes already
-use in production. Three existing pieces do most of the work:
+AIRuntime pause and resume extends the snapshot and restore path that sandboxes
+already run in production, rather than introducing a new one. Three existing
+components carry most of the work, each with a single, well-defined role:
 
-- The **SnapshotJob** and its node-side **SnapshotJobReconciler** take the checkpoint
-  on the GPU node, upload it to object storage and roll back on failure.
-- The **BuildDescriptor** records, at capture time, everything a restore must match:
-  the pod's shape, the runtime version and, new for this design, the GPU model,
-  driver version and GPU count.
-- The **checkpoint CSI driver** delivers the checkpoint to the restored pod on the
-  target node, from the node's local copy or from object storage, and verifies it.
+- **Capture: SnapshotJob and SnapshotJobReconciler.** When a runtime is paused, the
+  airuntime-operator creates a SnapshotJob. The SnapshotJobReconciler on the GPU node
+  executes it: it takes the checkpoint, uploads it to object storage, and rolls the
+  runtime back if any step fails.
+- **Compatibility: BuildDescriptor.** At capture time, the reconciler records a
+  BuildDescriptor alongside the checkpoint. It describes everything a restore must
+  match: the pod's shape, the runtime version and, new in this design, the GPU model,
+  driver version and GPU count. At resume, it is used to choose a compatible node and
+  to refuse an incompatible restore before any work begins.
+- **Delivery: checkpoint CSI driver.** At resume, the CSI driver on the target node
+  makes the checkpoint available to the restored pod, from the node's local copy when
+  one exists or from object storage otherwise, and verifies its checksum before the
+  container starts.
 
-What is new is the GPU part. Before the checkpoint, the GPU state of every process is
-suspended with NVIDIA `cuda-checkpoint`, so the checkpoint no longer refers to a
-physical GPU card and can be restored on any free GPU of the same model. For vLLM,
-the model weights and KV cache are moved out of the GPU first, so the checkpoint stays
-small.
+The new work is GPU-specific. Before the checkpoint is taken, the GPU state of every
+process is suspended with NVIDIA `cuda-checkpoint`. This detaches the workload from
+the physical GPU card, so the checkpoint can be restored on any available GPU of the
+same model rather than only on the original card. For vLLM, the model weights and KV
+cache are first moved out of GPU memory, which keeps the checkpoint small and makes
+both pause and resume faster.
 
 ```mermaid
 flowchart LR
