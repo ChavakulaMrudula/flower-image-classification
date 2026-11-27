@@ -47,11 +47,13 @@ runtimes to restore on any available, compatible GPU across the region.
 
 The architecture is structured around three core components:
 
-- **SnapshotJob and SnapshotJobReconciler** execute the checkpoint capture and
-  restore. On pause, the reconciler suspends GPU processes with `cuda-checkpoint`,
-  takes the container checkpoint via `runsc`, uploads the archive to S3 object
-  storage, and rolls back if any step fails. On resume, it restores the GPU state
-  onto the newly allocated card.
+- **SnapshotJob CR and SnapshotJobReconciler (sandbox-sr-operator):** The
+  `SnapshotJob` is a Kubernetes Custom Resource (`snapshotjobs.sandbox.neevcloud.com`).
+  It is watched and executed on the GPU node by the `sandbox-sr-operator` (running as
+  the `sandbox-snapshot-agent` DaemonSet). On pause, its reconciler suspends GPU
+  processes with `cuda-checkpoint`, takes the container checkpoint via `runsc`,
+  uploads the archive to S3 object storage, and rolls back if any step fails. On
+  resume, it restores the GPU state onto the newly allocated card.
 - **BuildDescriptor** records the exact configuration under which the snapshot
   was captured: GPU model, driver version, GPU count, container resources
   (CPU/memory), and runtime version. On resume, it ensures the workload is
@@ -73,14 +75,26 @@ The platform supports two snapshot strategies:
   the archive small, and weights are reloaded upon resume.
 
 ```mermaid
-flowchart LR
-    U["Customer"] -->|"pause / resume"| S["airuntime-service<br/>API, eligibility,<br/>GPU reservation"]
-    S -->|"spec.paused / spec.restore"| O["airuntime-operator<br/>pod, Service,<br/>SnapshotJob"]
-    O -->|"capture / restore job"| N["SnapshotJobReconciler<br/>on the GPU node"]
-    N -->|"upload"| R[("Object storage<br/>airuntime-snapshots")]
-    R -->|"download if not local"| C["Checkpoint CSI driver<br/>on the target node"]
-    C -->|"checkpoint for runsc restore"| P["Restored pod"]
-    S -->|"PAUSE / RESUME,<br/>storage usage"| B["Billing"]
+flowchart TD
+    subgraph ControlPlane["Control Plane (API & Database)"]
+        U["Customer"] -->|"1. POST /pause or /resume"| S["airuntime-service<br/>(API, Eligibility, GPU Reservation)"]
+        S -->|"2. Sets spec.paused / spec.restore"| CR["AIRuntime CR<br/>(airuntimes.airuntime.neevcloud.com)"]
+        S -->|"Billing events (PAUSE / RESUME)"| B["Billing Service"]
+    end
+
+    subgraph DataPlane["Regional Data Plane (airuntime-operator)"]
+        CR -->|"3. Watched by Controller & Reconciler"| AO["airuntime-operator<br/>(AIRuntime Reconciler)"]
+        AO -->|"4. Creates SnapshotJob CR"| SJ["SnapshotJob CR<br/>(snapshotjobs.sandbox.neevcloud.com)"]
+        AO -->|"Manages Pod & Service"| P["AIRuntime Pod<br/>(GPU Workload)"]
+    end
+
+    subgraph NodePlane["GPU Node (DaemonSet & Runtime)"]
+        SJ -->|"5. Reconciles SnapshotJob"| AG["sandbox-sr-operator<br/>(sandbox-snapshot-agent DaemonSet)"]
+        AG -->|"6. cuda-checkpoint + runsc checkpoint"| P
+        AG -->|"7. Uploads snapshot archive"| S3[("S3 Object Storage<br/>airuntime-snapshots bucket")]
+        S3 -->|"8. On resume: downloads checkpoint"| CSI["Checkpoint CSI Driver<br/>(checkpoint.csi.neev.io)"]
+        CSI -->|"Mounts checkpoint to restored pod"| P
+    end
 ```
 
 ### Eligibility
@@ -125,16 +139,19 @@ itself. Each has one clearly bounded responsibility:
 
 - **airuntime-service** (control plane) accepts the pause request, validates it,
   records the pause, and on completion releases the GPU reservation and switches
-  billing. It never talks to the node directly; it only sets `spec.paused` on the
-  AIRuntime custom resource.
-- **airuntime-operator** (data plane, per region) reacts to `spec.paused`. It takes
-  the pod out of service, creates the SnapshotJob with the runtime's capture profile,
-  and when the job finishes either deletes the pod and releases the GPU, or returns
-  the pod to service.
-- **SnapshotJobReconciler** (on every GPU node) executes the SnapshotJob for its
-  node. It performs every step that touches the workload, following the capture
-  profile: the vLLM quiesce and sleep, the GPU suspend, the freeze, the checkpoint,
-  the upload, the BuildDescriptor, and the rollback if anything fails.
+  billing. It never talks to the node directly; it updates `spec.paused` on the
+  `AIRuntime` custom resource.
+- **airuntime-operator** (data plane, per region) runs the `AIRuntimeReconciler`
+  which watches the `AIRuntime` CR and reacts to `spec.paused`. It takes the pod
+  out of service, creates the `SnapshotJob` CR (`snapshotjobs.sandbox.neevcloud.com`)
+  with the runtime's capture profile, and when the job finishes either deletes the
+  pod and releases the GPU, or returns the pod to service.
+- **sandbox-sr-operator / SnapshotJobReconciler** (node agent, running as the
+  `sandbox-snapshot-agent` DaemonSet on every GPU node) watches and executes the
+  `SnapshotJob` CR for its node. It performs every step that touches the workload,
+  following the capture profile: the vLLM quiesce and sleep, the GPU suspend via
+  `cuda-checkpoint`, the container freeze, the checkpoint via `runsc`, the upload
+  to S3 object storage, the BuildDescriptor, and the rollback if anything fails.
 - **vLLM engine** (light snapshot only) exposes its developer control API, which the
   reconciler calls to stop serving, offload the KV cache and release its GPU memory.
 - **Storage.** Object storage (Ceph RGW) holds the checkpoint. Redis holds the vLLM
@@ -500,16 +517,17 @@ checkpoint CSI driver with its restore gate. The BuildDescriptor and the CSI dri
 are described where they are used, in the pause and resume flows. This section
 summarises the changes to the SnapshotJob and its reconciler.
 
-#### SnapshotJob and SnapshotJobReconciler
+#### SnapshotJob CR and SnapshotJobReconciler (sandbox-sr-operator)
 
-Today, a sandbox pause creates a SnapshotJob, and the SnapshotJobReconciler on the
-sandbox's node checkpoints the container with `runsc checkpoint`, uploads it through
-the snapshot store with compression and a checksum, and reports the result on the
-job. It already handles retries after an interrupted capture, memory checks before a
-capture, and cleanup of stored objects when the job is deleted. aiagent-service
-mirrors the job's status into its own snapshot records.
+Today, a sandbox pause creates a `SnapshotJob` CR (`snapshotjobs.sandbox.neevcloud.com`),
+and the `sandbox-sr-operator` (running as the `sandbox-snapshot-agent` DaemonSet on the
+node) checkpoints the container with `runsc checkpoint`, uploads it through the snapshot
+store with compression and a checksum, and reports the result on the job. It already
+handles retries after an interrupted capture, memory checks before a capture, and
+cleanup of stored objects when the job is deleted. aiagent-service mirrors the job's
+status into its own snapshot records.
 
-AIRuntime uses the same SnapshotJob resource and the same reconciler. The
+AIRuntime uses the same SnapshotJob resource and the same node reconciler. The
 airuntime-operator creates the job, and airuntime-service mirrors its status into a
 new `airuntime_checkpoints` table in the same way aiagent-service does for sandboxes.
 The job gains a few optional fields: a capture profile (`standard` or `vllm`), the
