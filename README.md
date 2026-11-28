@@ -167,51 +167,7 @@ sequenceDiagram
     S->>S: PAUSE to billing, audit
 ```
 
-#### 1. How the workload is recognised
-
-The platform decides how a runtime is captured. The customer does not choose, and the
-decision is made once, when the runtime is created, not at pause time.
-
-**Template tags.** Every allowlisted template carries pause tags in the template catalog:
-
-- `pause.neev.ai/capture`: how the runtime is captured. The value is `cuda-suspend`
-  (the default) or `vllm-offload`.
-- `pause.neev.ai/weights-source`: vLLM templates only. Where the model weights can be
-  reloaded from: `catalog`, for the aimodels-service regional cache, or `volume`, for
-  the runtime's own volume.
-- `pause.neev.ai/control-port`: vLLM templates only. The port of the engine's control
-  API.
-
-Only the vLLM template version built for pause is tagged `vllm-offload`. Its engine
-starts with:
-
-- `--enforce-eager` and `--enable-sleep-mode`;
-- `VLLM_SERVER_DEV_MODE=1`, so the control API (`/pause`, `/sleep`, `/wake_up`,
-  `/collective_rpc`, `/resume`) is served;
-- KV-cache offload to the region's Redis.
-
-Every other template, including PyTorch, TensorFlow, Triton, Jupyter and Ubuntu-based
-templates, is captured with `cuda-suspend`.
-
-**Recording the method.** When the runtime is created, airuntime-service reads the
-template's tags and stores the result on the runtime as `capture_method`:
-
-- It is `vllm-offload` only when the template is tagged so **and** the weights source
-  can be reloaded: a catalog model, or a model on the runtime's own volume.
-- In every other case, including a vLLM model loaded from anywhere else, it is
-  `cuda-suspend`.
-
-The method is copied onto the AIRuntime resource, and airuntime-operator passes it to
-the node agent as `captureMethod` on the SnapshotJob. For `vllm-offload` it also passes
-`controlEndpoint`, which is the pod IP and control port, and `kvCacheKey`, a Redis key
-scoped to the runtime and the checkpoint.
-
-**Check at pause time.** Before it offloads anything, the agent confirms that the
-engine's control API answers. If it does not, the agent captures the runtime with
-`cuda-suspend` instead and records the fallback on the job. The fallback rate is
-reported (see Observability).
-
-#### 2. How the snapshot is taken
+#### How the snapshot is taken
 
 Both methods run inside one SnapshotJob on the runtime's GPU node, after the pod has
 left the Service.
@@ -258,42 +214,56 @@ memory, without any change to the template.
 ##### vLLM offloading (vLLM workloads)
 
 The GPU memory of a vLLM runtime is almost entirely model weights and KV cache. vLLM
-offloading moves both out of GPU memory first, through the engine's own control API.
-CUDA suspension then captures only the small state that remains.
+offloading moves both out of GPU memory before the snapshot:
+
+- **The weights go to the node-local model cache,** with a copy in object storage
+  (S3).
+- **The KV cache goes to Redis.**
+
+CUDA suspension then captures only the small state that remains, so the snapshot is
+small. Because the weights are not in the snapshot, a resume on another node needs them
+downloaded from S3 into that node's cache first (see Resume flow, step 4). This applies
+only to vLLM templates that use offloading. Every other template uses CUDA suspension
+alone, with the weights inside the snapshot.
 
 ```mermaid
 sequenceDiagram
     participant A as sandbox-snapshot-agent<br/>(GPU node)
     participant V as vLLM engine
+    participant C as Node-local<br/>model cache
+    participant S3 as Object storage (S3)
     participant R as Redis
 
     Note over A: after the pre-check
     A->>V: /pause (drain in-flight requests)
-    V->>R: offload KV cache under kvCacheKey
-    A->>V: /sleep?level=2 (free weights and KV cache)
+    A->>C: confirm weights present (by digest)
+    A->>S3: upload weights once if S3 has no copy
+    V->>R: offload KV cache
+    A->>V: /sleep?level=2 (free weights and KV cache from GPU)
     Note over A: then freeze, CUDA suspension, checkpoint and upload
 ```
 
 1. **Pause the engine.** The agent calls `/pause`. vLLM stops accepting new requests,
    completes the requests in flight within the drain timeout (default 60 seconds), and
    stops scheduling.
-2. **Offload the KV cache.** The engine's KV cache is written to the region's Redis
-   under `kvCacheKey`, so it can be restored on any node.
-3. **Sleep the engine.** The agent calls `/sleep?level=2`. vLLM discards the weights and
+2. **Offload the weights to the node-local cache.** The engine loaded its weights from
+   the node-local model cache, a host directory on the GPU node that the pod mounts. The
+   agent confirms that the cache holds them, identified by their sha256 digest. It then
+   makes sure object storage also holds a copy, so another node can be pre-warmed on
+   resume. Weights already in S3, as every catalog model is in the aimodels-service
+   regional cache, are not uploaded again. Otherwise the agent uploads them once, keyed
+   by digest.
+3. **Offload the KV cache to Redis.** The engine's KV cache is written to the region's
+   Redis under a key scoped to the runtime and the checkpoint, so it can be restored on
+   any node.
+4. **Sleep the engine.** The agent calls `/sleep?level=2`. vLLM discards the weights and
    the KV cache from GPU memory. The engine process stays alive with only a small amount
    of GPU memory in use.
-4. **CUDA suspension.** Steps 2 to 6 of CUDA suspension then run unchanged. Because the
-   GPU memory is now small, the checkpoint, the memory headroom it needs, and the
-   upload are all small.
-5. **Record.** The agent also records the weights source and `kvCacheKey`. On resume
-   the engine is woken in a fixed order:
-   1. `/wake_up?tags=weights`;
-   2. `/collective_rpc` with `reload_weights`, from the regional cache or the volume;
-   3. `/wake_up?tags=kv_cache`, refilled from Redis;
-   4. `/resume`.
-
-   The `reload_weights` call is required. Without it, the model produces garbage after a
-   level 2 sleep.
+5. **CUDA suspension.** Steps 2 to 6 of CUDA suspension then run unchanged. Because the
+   GPU memory is now small, the checkpoint, the memory headroom it needs and the upload
+   are all small.
+6. **Record.** The agent records the weights digest, their S3 location and the Redis
+   key. airuntime-service stores them in the BuildDescriptor, where resume reads them.
 
 #### Volume consistency
 
@@ -369,15 +339,47 @@ the service moves the runtime to `Resuming`, writes an audit entry, sets
 `spec.restore` on the AIRuntime resource with the checkpoint's location, checksum and
 descriptor, and returns `202`.
 
-**4. Weights pre-warm (SnapshotJobReconciler, light snapshot only).** A light
-snapshot does not contain the weights, so they must be available on the target node
-before the engine wakes. For a catalog model, the operator creates a pre-warm
-SnapshotJob on the reserved node, and the SnapshotJobReconciler there makes sure the
-node's model cache holds the weights recorded in the descriptor. On the original node,
-or any node that already has them, it completes immediately; otherwise it downloads
-them from the aimodels-service regional cache in object storage and verifies them.
-For a model stored on the runtime's volume, no pre-warm is needed, because the same
-volume is attached to the restored pod. A full snapshot skips this step.
+**4. Weights pre-warm, before the pod is created (vLLM offloading only).** The
+snapshot of a vLLM runtime does not contain the model weights, and the engine reloads
+them from the node-local model cache when it wakes. The target node must therefore hold
+the weights before the restore pod exists. airuntime-operator does not create the pod
+until this step has finished:
+
+1. The operator creates a pre-warm SnapshotJob on the reserved node, carrying the weights
+   digest and S3 location from the BuildDescriptor.
+2. The agent on that node checks its local model cache for that digest.
+   - **Same node, or a node that already has the weights:** the job completes at once.
+   - **Different node without the weights:** the agent downloads them from S3 into the
+     node-local cache, verifies the sha256 and marks the job `Ready`.
+3. Only when the pre-warm job is `Ready` does the operator go on to build the restore
+   pod. If the download fails or times out, the resume fails as described under
+   **Failure**. The runtime stays `Paused`, and no pod is ever started without its
+   weights.
+
+For a model stored on the runtime's own volume, the same volume is attached to the
+restored pod, so no pre-warm is needed. Runtimes captured with CUDA suspension alone
+skip this step, because their weights are inside the snapshot.
+
+```mermaid
+sequenceDiagram
+    participant S as airuntime-service
+    participant O as airuntime-operator
+    participant A as sandbox-snapshot-agent<br/>(target node)
+    participant S3 as Object storage (S3)
+    participant P as Restore pod
+
+    S->>O: spec.restore (GPU reserved on target node)
+    O->>A: pre-warm SnapshotJob (weights digest, S3 location)
+    alt weights already in node-local cache
+        A-->>O: Ready
+    else not in cache
+        A->>S3: download weights
+        A->>A: verify sha256, write to node-local cache
+        A-->>O: Ready
+    end
+    O->>P: create restore pod (restore gate, node affinity)
+    Note over P: checkpoint delivered by CSI driver,<br/>runsc restore, then engine wake-up
+```
 
 **5. Pod rebuild (airuntime-operator, BuildDescriptor and restore gate).** The
 operator builds the pod from the runtime's spec and adds a node affinity for the
@@ -414,12 +416,19 @@ driver itself is used unchanged from sandboxes.
 
 **7. GPU restore (SnapshotJobReconciler).** The operator creates a restore SnapshotJob.
 The SnapshotJobReconciler restores the GPU state of each recorded process onto the
-newly allocated GPU with `cuda-checkpoint`, and the processes continue. For a full
-snapshot, this completes the restore: the GPU memory, weights included, is back
-exactly as it was. For a light snapshot, the reconciler then wakes the engine in the
-order described under Capture approaches: `/wake_up?tags=weights`, `reload_weights`,
-`/wake_up?tags=kv_cache` filled from Redis, and `/resume`. The Redis keys are deleted
-once the engine is serving.
+newly allocated GPU with `cuda-checkpoint`, and the processes continue. For a runtime
+captured with CUDA suspension alone, this completes the restore: the GPU memory,
+weights included, is back exactly as it was. For vLLM offloading, the reconciler then
+wakes the engine in the following fixed order:
+
+1. `/wake_up?tags=weights`;
+2. `/collective_rpc` with `reload_weights`, loading the weights from the node-local
+   cache that step 4 pre-warmed. This call is required: without it the model produces
+   garbage after a level 2 sleep;
+3. `/wake_up?tags=kv_cache`, refilled from Redis;
+4. `/resume`.
+
+The Redis key is deleted once the engine is serving.
 
 **8. Return to service (airuntime-operator and airuntime-service).** When the
 template's readiness check passes, the operator sets the serving condition to true,
