@@ -161,25 +161,6 @@ sequenceDiagram
     S->>S: save checkpoint details, release GPU reservation
     S->>S: PAUSE to billing, audit
 ```
-
-#### Snapshot Execution Flow
-
-The snapshot is executed on the runtime's GPU node by `sandbox-sr-operator` inside a single `SnapshotJob`:
-
-```mermaid
-sequenceDiagram
-    participant A as sandbox-sr-operator<br/>(GPU node)
-    participant P as Workload Pod
-    participant S3 as Object storage (S3)
-
-    A->>A: 1. Pre-check (headroom & scratch disk)
-    A->>P: 2. Freeze container
-    A->>P: 3. CUDA suspension (cuda-checkpoint)
-    A->>A: 4. runsc checkpoint
-    A->>S3: 5. Upload checkpoint
-    A->>A: 6. Report, job Ready
-```
-
 1. **Pre-check.** `sandbox-sr-operator` confirms that the pod's memory limit has sufficient headroom to absorb the container's working set plus all GPU VRAM in use. It also confirms that the node has enough scratch disk space for the checkpoint archive. If either check fails, the job fails safely and the runtime continues running.
 2. **Freeze the container.** `sandbox-sr-operator` halts all user processes and threads in the container.
 3. **CUDA suspension.** `cuda-checkpoint` pauses all GPU tasks, copies all GPU VRAM into host RAM, and disconnects the container from the physical GPU.
