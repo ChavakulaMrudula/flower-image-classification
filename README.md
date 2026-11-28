@@ -261,34 +261,6 @@ Snapshots contain customer data (model weights, prompts, and memory context) and
 - **Access Control:** A snapshot can only be restored into its original runtime by authorized users who have permissions to manage that runtime.
 - **Audit Logging:** Every action (pause requested, paused, resume requested, resumed, failures, and deletion) is recorded in the platform audit log with the user's identity.
 
-## Implementation plan
-
-- **Increase the snapshot network link (infrastructure).** Upload speed, not the code, is
-  what makes pause slow today. The network path to S3 is 1 Gbps:
-  - **Upload (pause): ~40 MB/s.** Ceph writes every object 3 times (3× replication), so a
-    1 Gbps link gives only about a third of its speed to uploads. A 19 GB snapshot takes
-    **~8 minutes** to upload.
-  - **Download (resume): ~108 MB/s.** This already fills the 1 Gbps link. The same 19 GB
-    snapshot takes **~3 minutes** to download.
-  - Adding more parallel upload parts does not help (4 to 32 parts all stay at ~30–40 MB/s),
-    because the link is the limit.
-  - Larger snapshots are worse: a ~100 GB snapshot from a large-VRAM GPU takes ~45–55
-    minutes to upload, so any snapshot above ~25–30 GB fails today's 15-minute pause
-    timeout.
-
-  **Ask:** upgrade all three hops to 10 Gbps minimum (25 Gbps preferred): GPU nodes →
-  S3 gateway (RGW), RGW → Ceph OSDs, and the Ceph replication network between OSDs.
-  Upgrading only one hop leaves uploads at ~40 MB/s. Expected times after the upgrade
-  (estimates, to be confirmed by measuring):
-
-  | Snapshot | Today (1 Gbps) upload / download | 10 Gbps upload / download | 25 Gbps upload / download |
-  |---|---|---|---|
-  | 19 GB | ~8 min / ~3 min | ~1 min / ~30 s | ~30 s / ~30 s |
-  | 100 GB | ~50 min / ~15 min | ~3–5 min / ~2–3 min | ~1–2 min / ~2–3 min (disk-bound) |
-
-  At 25 Gbps the next limit is the GPU node's local disk (~0.64 GB/s write) and
-  compression CPU, not the network.
-
 ## Trade-offs
 
 - **Host RAM must exceed GPU VRAM (Higher Cost):** During pause, GPU VRAM is copied into host RAM. Even if a workload only needs 16 GB RAM to run, the user must allocate extra RAM (e.g., 64 GB RAM for a 32 GB GPU) so the pod doesn't crash during pause, which increases the hourly plan cost.
@@ -327,3 +299,75 @@ Snapshots contain customer data (model weights, prompts, and memory context) and
 - **Keeping vLLM weights and KV cache in the checkpoint.** They make up most of the
   GPU memory, so the checkpoint and the upload would be several times larger.
 - **External KV cache offloading (LMCache / Redis).** The concept of LMCache will be utilized in `aimodel` for model-serving caching. For `airuntime` pause and resume, it is intentionally excluded for now to keep the pause and resume workflow simple, robust, and free of external database infrastructure. Instead, vLLM releases weights and clears the temporary KV cache via sleep (level 2), reloading weights from the local node cache in under 1 second and recomputing tokens on demand upon resume.
+
+## Implementation plan
+
+- **Increase the snapshot network link (infrastructure).** Upload speed, not the code, is
+  what makes pause slow today. The network path to S3 is 1 Gbps:
+  - **Upload (pause): ~40 MB/s.** Ceph writes every object 3 times (3× replication), so a
+    1 Gbps link gives only about a third of its speed to uploads. A 19 GB snapshot takes
+    **~8 minutes** to upload.
+  - **Download (resume): ~108 MB/s.** This already fills the 1 Gbps link. The same 19 GB
+    snapshot takes **~3 minutes** to download.
+  - Adding more parallel upload parts does not help (4 to 32 parts all stay at ~30–40 MB/s),
+    because the link is the limit.
+  - Larger snapshots are worse: a ~100 GB snapshot from a large-VRAM GPU takes ~45–55
+    minutes to upload, so any snapshot above ~25–30 GB fails today's 15-minute pause
+    timeout.
+
+  **Ask:** upgrade all three hops to 10 Gbps minimum (25 Gbps preferred): GPU nodes →
+  S3 gateway (RGW), RGW → Ceph OSDs, and the Ceph replication network between OSDs.
+  Upgrading only one hop leaves uploads at ~40 MB/s. Expected times after the upgrade
+  (estimates, to be confirmed by measuring):
+
+  | Snapshot | Today (1 Gbps) upload / download | 10 Gbps upload / download | 25 Gbps upload / download |
+  |---|---|---|---|
+  | 19 GB | ~8 min / ~3 min | ~1 min / ~30 s | ~30 s / ~30 s |
+  | 100 GB | ~50 min / ~15 min | ~3–5 min / ~2–3 min | ~1–2 min / ~2–3 min (disk-bound) |
+
+  At 25 Gbps the next limit is the GPU node's local disk (~0.64 GB/s write) and
+  compression CPU, not the network.
+
+- **Pause flow.**
+  - **airuntime-service:**
+    - Add `POST .../airuntimes/{airuntime_id}/pause` to the OpenAPI spec.
+    - Check eligibility (gVisor with nvproxy, on-demand plan, network volume) and reject
+      ineligible runtimes with a clear reason.
+    - Move the runtime from `Running` to `Pausing`, create the snapshot record with the pod
+      shape part of the `BuildDescriptor`, and set `spec.paused: true` on the `AIRuntime` CR.
+    - When the operator reports `Paused`, save the checkpoint details, release the GPU
+      reservation, and send the PAUSE billing event and the audit entry.
+  - **Database:** migration for the `airuntime_snapshots` table.
+  - **airuntime-operator:** on `spec.paused: true`, remove the pod from the Service and
+    create a `SnapshotJob` for the pod's GPU node. When the `SnapshotJob` is `Ready`, delete
+    the pod and its GPU claim and set the phase to `Paused`.
+  - **sandbox-sr-operator (SnapshotJobReconciler):**
+    - Pre-check that the pod has memory headroom for the GPU memory and the node has scratch
+      disk space; reject the job otherwise and leave the workload running.
+    - vLLM only: pause the engine and put it to sleep (level 2) before the freeze.
+    - Freeze the container, run `cuda-checkpoint` (lock and checkpoint) on every process that
+      holds a GPU context, then run `runsc checkpoint`.
+    - Compress with zstd, upload to the `airuntime-snapshots` bucket as a multipart upload
+      with sha256, and record the GPU model, driver, GPU count and `runsc` version in the
+      `SnapshotJob` status.
+    - Roll back on any failure: restore and unlock CUDA, wake and resume vLLM, unfreeze the
+      container, so the workload keeps running.
+
+- **Resume flow.**
+  - **airuntime-service:**
+    - Add `POST .../airuntimes/{airuntime_id}/resume` to the OpenAPI spec.
+    - Check the snapshot's `BuildDescriptor` against available nodes and reject a mismatch
+      with `400 checkpoint_incompatible`.
+    - Reserve a matching GPU through inventory, preferring the node it was paused on, move
+      the runtime to `Resuming` and set `spec.restore` on the `AIRuntime` CR.
+    - When the pod is healthy, set the runtime to `Running`, send the RESUME billing event and
+      the audit entry, and delete the snapshot.
+  - **airuntime-operator:** schedule the restore pod on the reserved node with the same pod
+    shape as the source pod and the checkpoint CSI volume. vLLM only: make sure the model
+    weights are in the node cache before the container starts. Add the pod back to the
+    Service once `/health` returns 200.
+  - **Checkpoint CSI driver:** download the checkpoint from S3, verify its sha256 and mount it
+    before the container starts, so `runsc restore` can start from it.
+  - **sandbox-sr-operator:** after `runsc restore`, run `cuda-checkpoint --action restore` and
+    `--action unlock` to attach the processes to the new GPU. vLLM only: wake the weights,
+    reload them from the node cache, wake the KV cache and resume the engine.
