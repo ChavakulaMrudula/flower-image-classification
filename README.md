@@ -217,9 +217,9 @@ For standard templates, the entire GPU memory state (including model weights, op
 1. **User Request & Validation:** The user triggers Resume (`POST .../airuntimes/{id}/resume`). `airuntime-service` checks user permissions and verifies the runtime is `Paused`.
 2. **Compatibility check:** `airuntime-service` checks the snapshot's `BuildDescriptor` in the database to confirm a matching node exists (same GPU model, driver version, and `runsc` build). If incompatible, the request is rejected with `400 checkpoint_incompatible`.
 3. **GPU Reservation:** `airuntime-service` reserves a matching GPU via inventory (preferring the node it was paused on), updates status to `Resuming`, and sets `spec.restore` on the `AIRuntime` CR.
-4. **Pod Creation & Checkpoint Delivery:** `airuntime-operator` schedules the restored pod onto the reserved node. Before the container starts:
-   - **Model weights (vLLM only):** if the node cache does not have them, they are downloaded from `s3://validated-models/<model_id>/` into the node cache.
-   - **Checkpoint:** the Checkpoint CSI driver downloads `s3://airuntime-snapshots/<namespace>/<airuntime_id>/<snapshotjob_name>.tar.zst`, verifies its sha256 and mounts it.
+4. **Pod Creation & Checkpoint Delivery:** `airuntime-operator` schedules the restored pod onto the reserved node. Before the container starts, both the checkpoint and model weights are downloaded onto the node:
+   - **Model weights (vLLM only):** If the node cache does not have them, the validated model weights are downloaded into the node cache before container start.
+   - **Checkpoint:** The Checkpoint CSI driver downloads the checkpoint from S3, verifies its sha256, and mounts it before container start.
 
    `runsc restore` then starts the container from the mounted checkpoint.
 5. **GPU State Restoration & Workload Resume:**
@@ -257,7 +257,7 @@ that node as follows:
 
 On the original node, the local copies of the checkpoint and the weights are used
 instead, which skips both downloads. That makes it the fastest path, but it is never
-required.
+required
 
 **Waiting for a GPU and no capacity.** At launch, a resume does not wait or queue: it
 reserves a GPU immediately or is refused, and the customer retries. The runtime stays
