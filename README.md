@@ -74,15 +74,29 @@ The platform supports two snapshot strategies:
   putting the engine to sleep. Excluding model weights from the checkpoint keeps
   the archive small, and weights are reloaded upon resume.
 
+The lifecycle consists of two separate phases:
+1. **Pause Phase (Upload to S3):** When a user requests pause, `airuntime-operator` creates a `SnapshotJob` CR, and `sandbox-sr-operator` on the running GPU node captures the memory state and uploads it to S3 object storage. Once uploaded, the pod is deleted and the GPU is released.
+2. **Resume Phase (Download from S3 via CSI Driver):** Later, when the user requests resume, `airuntime-service` reserves a compatible GPU, and `airuntime-operator` rebuilds the pod on the target node. The **Checkpoint CSI driver** then downloads the checkpoint from S3 and mounts it before the container starts, allowing `runsc restore` to resume the workload.
+
 ```mermaid
 flowchart LR
-    U["Customer"] -->|"pause / resume"| S["airuntime-service<br/>API, eligibility,<br/>GPU reservation"]
-    S -->|"spec.paused / spec.restore<br/>on AIRuntime CR"| O["airuntime-operator<br/>pod, Service,<br/>creates SnapshotJob"]
-    O -->|"SnapshotJob CR"| N["sandbox-sr-operator<br/>SnapshotJobReconciler<br/>on the GPU node"]
-    N -->|"upload"| R[("Object storage<br/>airuntime-snapshots")]
-    R -->|"download if not local"| C["Checkpoint CSI driver<br/>on the target node"]
-    C -->|"checkpoint for runsc restore"| P["Restored pod"]
-    S -->|"PAUSE / RESUME,<br/>storage usage"| B["Billing"]
+    U["Customer"] -->|"1. POST /pause"| S["airuntime-service<br/>API, eligibility,<br/>GPU reservation"]
+    U -->|"1. POST /resume"| S
+
+    subgraph PauseFlow["PAUSE FLOW (Capture & Upload to S3)"]
+        S -->|"2. spec.paused on AIRuntime CR"| O1["airuntime-operator<br/>creates SnapshotJob"]
+        O1 -->|"3. SnapshotJob CR"| N["sandbox-sr-operator<br/>(source GPU node)"]
+        N -->|"4. uploads checkpoint"| R[("S3 Object Storage<br/>airuntime-snapshots")]
+    end
+
+    subgraph ResumeFlow["RESUME FLOW (Download from S3 & Restore)"]
+        S -->|"2. spec.restore on AIRuntime CR"| O2["airuntime-operator<br/>schedules restored pod"]
+        O2 -->|"creates pod"| P["Restored Pod<br/>(runsc restore)"]
+        R -.->|"3. downloads checkpoint"| C["Checkpoint CSI driver<br/>(target GPU node)"]
+        C -->|"4. mounts volume before start"| P
+    end
+
+    S -->|"Billing events"| B["Billing"]
 ```
 
 ### Eligibility
