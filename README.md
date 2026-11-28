@@ -79,21 +79,29 @@ The lifecycle consists of two separate phases:
 2. **Resume Phase (Download from S3 via CSI Driver):** Later, when the user requests resume, `airuntime-service` reserves a compatible GPU, and `airuntime-operator` rebuilds the pod on the target node. The **Checkpoint CSI driver** then downloads the checkpoint from S3 and mounts it before the container starts, allowing `runsc restore` to resume the workload.
 
 ```mermaid
-flowchart LR
-    U["Customer"] -->|"1. POST /pause"| S["airuntime-service<br/>API, eligibility,<br/>GPU reservation"]
-    U -->|"1. POST /resume"| S
-
-    subgraph PauseFlow["PAUSE FLOW (Capture & Upload to S3)"]
-        S -->|"2. spec.paused on AIRuntime CR"| O1["airuntime-operator<br/>creates SnapshotJob"]
-        O1 -->|"3. SnapshotJob CR"| N["sandbox-sr-operator<br/>(source GPU node)"]
-        N -->|"4. uploads checkpoint"| R[("S3 Object Storage<br/>airuntime-snapshots")]
+flowchart TD
+    subgraph CP["Control Plane (CP)"]
+        U["Customer"] -->|"POST /pause or /resume"| AS["airuntime-service<br/>(API, Eligibility, GPU Reservation)"]
+        AS -->|"Sets spec.paused / spec.restore"| CR["AIRuntime CR"]
     end
 
-    subgraph ResumeFlow["RESUME FLOW (Download from S3 & Restore)"]
-        S -->|"2. spec.restore on AIRuntime CR"| O2["airuntime-operator<br/>schedules restored pod"]
-        O2 -->|"creates pod"| P["Restored Pod<br/>(runsc restore)"]
-        R -.->|"3. downloads checkpoint"| C["Checkpoint CSI driver<br/>(target GPU node)"]
-        C -->|"4. mounts volume before start"| P
+    subgraph DP["Data Plane (DP) - Regional Operator"]
+        CR -->|"Watches CR"| AO["airuntime-operator<br/>(AIRuntime Reconciler)"]
+    end
+
+    S3[("S3 Object Storage<br/>airuntime-snapshots bucket")]
+
+    subgraph SourceNode["Source GPU Node (Pause Flow)"]
+        AO -->|"1. Creates SnapshotJob CR"| SJ["SnapshotJob CR"]
+        SJ -->|"2. Reconciles"| AG["sandbox-sr-operator<br/>(sandbox-snapshot-agent DaemonSet)"]
+        AG -->|"3. Suspends CUDA & checkpoints"| P1["Source Pod"]
+        AG -->|"4. Uploads checkpoint archive"| S3
+    end
+
+    subgraph TargetNode["Target GPU Node (Resume Flow)"]
+        AO -->|"1. Schedules pod on target node"| P2["Restored Pod<br/>(runsc restore)"]
+        S3 -.->|"2. Downloads checkpoint when scheduled"| CSI["Checkpoint CSI Driver<br/>(checkpoint.csi.neev.io)"]
+        CSI -->|"3. Mounts volume before container starts"| P2
     end
 ```
 
