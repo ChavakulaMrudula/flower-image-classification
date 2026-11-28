@@ -194,74 +194,33 @@ cache (see Resume flow, step 4).
 sequenceDiagram
     participant A as sandbox-snapshot-agent<br/>(GPU node)
     participant V as vLLM engine
-    participant C as Node-local<br/>model cache
-    participant S3 as Object storage (S3)
     participant R as Redis
+    participant S3 as Object storage (S3)
 
-    A->>A: 1. pre-check
+    A->>A: 1. pre-check (headroom & scratch disk)
     A->>V: 2. /pause (drain in-flight requests)
-    A->>C: 3. confirm weights present (by digest)
-    A->>S3: 3. upload weights once if S3 has no copy
-    V->>R: 4. offload KV cache
-    A->>V: 5. /sleep?level=2 (free weights and KV cache from GPU)
-    A->>A: 6. freeze container
-    A->>A: 7. CUDA suspension (cuda-checkpoint)
-    A->>A: 8. runsc checkpoint
-    A->>S3: 9. upload checkpoint
-    A->>A: 10. report, job Ready
+    V->>R: 3. offload KV cache
+    A->>V: 4. /sleep?level=2 (discard weights & KV cache from GPU)
+    A->>A: 5. freeze container
+    A->>A: 6. CUDA suspension (cuda-checkpoint)
+    A->>A: 7. runsc checkpoint
+    A->>S3: 8. upload checkpoint
+    A->>A: 9. report, job Ready
 ```
 
-1. **Pre-check.** The agent confirms three things before touching the workload:
-   - the engine's control API answers;
-   - the pod's memory limit can hold the guest's memory plus the GPU memory left after
-     sleep;
-   - the node has enough scratch disk for the checkpoint.
+1. **Pre-check.** Before touching the workload, the agent performs a safety validation on the node:
+   - **Pod Memory Headroom:** Verifies that the pod's configured memory limit has sufficient headroom to absorb the container's working set plus the GPU VRAM copied into host RAM without triggering an OOM kill;
+   - **Scratch Disk Space:** Confirms the node has sufficient local scratch disk space to stage the checkpoint archive before S3 upload.
 
-   If any check fails, the job fails and the runtime keeps serving.
-2. **Pause the engine.** The agent calls `/pause`. vLLM stops accepting new requests,
-   completes the requests already in flight within the drain timeout (default
-   60 seconds), and stops scheduling. From here the engine does no new work, so its
-   state can be moved safely.
-3. **Offload the weights to the node-local cache.** The engine loaded its weights from
-   the node-local model cache, a host directory on the GPU node that the pod mounts. The
-   agent confirms that the cache holds those weights, identified by their sha256 digest.
-   It then makes sure S3 also holds a copy, so a different node can be pre-warmed on
-   resume:
-   - weights already in S3, which every catalog model is through the aimodels-service
-     regional cache, are not uploaded again;
-   - otherwise the agent uploads them once, keyed by digest.
-4. **Offload the KV cache to Redis.** The engine's KV cache is written to the region's
-   Redis under a key scoped to this runtime and this checkpoint, so it can be restored on
-   any node.
-5. **Sleep the engine.** The agent calls `/sleep?level=2`. vLLM discards the weights and
-   the KV cache from GPU memory. The engine process stays alive and holds only a small
-   amount of GPU memory.
-6. **Freeze.** The agent freezes the container (`ctr task pause` on the pod sandbox).
-   From this point nothing in the container runs or writes to the volume.
-7. **CUDA suspension.** For every process in the container that holds a GPU context,
-   NVIDIA `cuda-checkpoint` first **locks** the process, so its running GPU work finishes
-   and no new GPU work can start. It then **checkpoints** the process: the small
-   remaining GPU memory is copied into the process's host memory, and its GPU context
-   and its handles to the GPU card are released. The container then no longer depends on
-   the physical GPU.
-8. **runsc checkpoint.** Only after every CUDA process is suspended does the agent run
-   `runsc checkpoint --leave-running`. runsc writes the container's CPU state and memory,
-   including the copied GPU memory, to a local checkpoint directory. Because the weights
-   and KV cache were moved out first, this checkpoint is small. Because of
-   `--leave-running`, the frozen container is still present, so a failed pause can be
-   rolled back on the same GPU.
-9. **Upload.** The checkpoint is compressed with zstd, streamed to the
-   `airuntime-snapshots` bucket as a multipart upload with a sha256, and kept as a local
-   copy on the node. The checkpoint is small, so this step is short.
-10. **Report.** The agent records:
-    - the GPU model, driver version and `runsc` version;
-    - the checkpoint's location, size and sha256;
-    - the weights digest and their S3 location;
-    - the Redis key of the KV cache.
-
-    It then marks the job `Ready`. airuntime-service stores these details in the
-    checkpoint record, where resume reads them. The container stays frozen until
-    airuntime-operator deletes the pod.
+   If either check fails, the pause request is safely rejected, and the runtime continues running without disruption.
+2. **Pause the engine.** The agent calls `/pause`. vLLM stops accepting new requests, completes in-flight requests within the drain timeout, and stops scheduling.
+3. **Offload the KV cache to Redis.** The engine's active KV cache is extracted and streamed to regional Redis storage under a key scoped to this runtime, keeping the memory snapshot compact.
+4. **Sleep the engine.** The agent calls `/sleep?level=2`. vLLM purges the model weights and KV cache from GPU memory (as model weights already reside in the persistent cache/storage). The engine process remains alive in a dormant state with minimal residual VRAM (<500MB).
+5. **Freeze.** The agent freezes the container (`ctr task pause` on the pod sandbox). From this point nothing in the container runs or writes to the volume.
+6. **CUDA suspension.** For every process in the container that holds a GPU context, NVIDIA `cuda-checkpoint` locks the process, copies the minimal residual GPU state into host memory, and closes handles to `/dev/nvidia*`. The container is now detached from the GPU.
+7. **runsc checkpoint.** The agent runs `runsc checkpoint --leave-running`. Because weights and KV cache were excluded from GPU memory, the captured memory state is small (comparable to a CPU container).
+8. **Upload to S3.** The compressed checkpoint is streamed to the `airuntime-snapshots` S3 bucket.
+9. **Report & Completion.** The agent records the GPU hardware metadata (model, driver, runsc version), checkpoint location, and KV cache Redis key, then marks `SnapshotJob` status as `Ready`. airuntime-service stores these details in the checkpoint record, where resume reads them. The container remains frozen until airuntime-operator deletes the pod.
 
 ##### PyTorch, TensorFlow, Triton, Jupyter and Ubuntu-based workloads: suspend and checkpoint
 
