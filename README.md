@@ -486,6 +486,29 @@ none is free, it uses another node in the region with the same GPU model, driver
 anywhere in the region, the resume is refused with `400 insufficient_resources` and
 the runtime stays `Paused`.
 
+**Restoring on another node.** A paused runtime is never tied to the node it was paused
+on. Everything it needs is kept in regional storage, so it can be restored on any node
+in the region that has a free GPU of the same model with the same driver and `runsc`
+version. When the runtime lands on a different node, each piece of its state reaches
+that node as follows:
+
+- **Checkpoint.** The checkpoint CSI driver downloads it from the `airuntime-snapshots`
+  bucket and verifies its sha256 before the container starts (step 6).
+- **GPU state.** It is inside the checkpoint and is restored onto the new GPU card with
+  `cuda-checkpoint` (step 7). The new card does not need to be the one the runtime was
+  paused on.
+- **Model weights (vLLM).** They are not in the checkpoint. The pre-warm step downloads
+  them from S3 into the new node's local model cache before the pod is created
+  (step 4). The engine then reloads them from that cache with `reload_weights`.
+- **KV cache (vLLM).** It is held in the region's Redis, not on the node, so the engine
+  on the new node reads it back from Redis when it wakes (step 7).
+- **Volume.** The runtime's network volume is attached to the new pod. Nothing is
+  copied or cloned.
+
+On the original node, the local copies of the checkpoint and the weights are used
+instead, which skips both downloads. That makes it the fastest path, but it is never
+required.
+
 **Waiting for a GPU and no capacity.** At launch, a resume does not wait or queue: it
 reserves a GPU immediately or is refused, and the customer retries. The runtime stays
 `Paused` with its checkpoint in either case.
@@ -494,6 +517,55 @@ reserves a GPU immediately or is refused, and the customer retries. The runtime 
 minutes), the operator deletes the pod, the GPU reservation is released and the
 runtime returns to `Paused` with its checkpoint kept and the reason recorded. A
 resume never falls back to a fresh start, so saved state is never silently lost.
+
+### Redis for the vLLM KV cache
+
+On pause, a vLLM runtime's KV cache is moved out of GPU memory into Redis, so that it is
+kept off the node and can be restored on any node in the region. This section describes
+that store at a high level.
+
+**Deployment.** Each region runs one dedicated Redis deployment for paused vLLM KV
+caches. It runs in the regional data-plane cluster and is reachable from every GPU node.
+It is separate from any Redis used by other platform services, so its capacity and
+eviction rules are set for this use only. It runs with persistence enabled, so a Redis
+restart does not lose a paused runtime's KV cache.
+
+**What is stored.** Each pause stores one KV cache entry for one runtime, under a key
+built from the organization, the runtime and the checkpoint:
+
+`airuntime-kv:{org_id}:{airuntime_id}:{checkpoint_id}`
+
+Because the checkpoint id is part of the key, an older pause can never be read by a
+newer resume. The key is recorded in the checkpoint record, so resume reads exactly the
+entry that pause wrote.
+
+**Write, on pause.** After vLLM `/pause`, the KV cache is offloaded from the engine to
+Redis under the runtime's key. The pause continues only once the write is confirmed.
+If the write fails, the pause is rolled back and the runtime keeps serving.
+
+**Read, on resume.** After `/wake_up?tags=kv_cache`, the engine reads its KV cache back
+from Redis, on whichever node the runtime was restored to. The engine then resumes with
+the cache it had before the pause.
+
+**Lifecycle.** The entry exists only while the runtime is paused:
+
+- it is deleted once the resumed engine is serving;
+- it is deleted when a pause is rolled back;
+- it is deleted when the runtime is deleted.
+
+Nothing else removes it while the runtime is paused. Because paused runtimes have no
+expiry, the entry carries no TTL, and Redis must not evict it.
+
+**Security and tenancy.** Only the sandbox-snapshot-agent can reach Redis: access is
+limited by network policy and by an ACL user. The connection uses TLS, with credentials
+mounted from a Secret. The customer's runtime never talks to Redis directly. The key
+names the organization and runtime, so one runtime's KV cache is never read into
+another.
+
+**Capacity and monitoring.** Redis is sized from the number of paused vLLM runtimes and
+the size of their KV caches. Memory use, entry count, and write and read failures are
+reported in Observability. An alert fires before the store reaches its memory limit,
+because a full store would cause new vLLM pauses to fail and roll back.
 
 ### Customer experience and API
 
