@@ -54,11 +54,11 @@ The architecture is structured around three core components:
   processes with `cuda-checkpoint`, takes the container checkpoint via `runsc`,
   uploads the archive to S3 object storage, and rolls back if any step fails. On
   resume, it restores the GPU state onto the newly allocated card.
-- **BuildDescriptor** records the exact configuration under which the snapshot
-  was captured: GPU model, driver version, GPU count, container resources
-  (CPU/memory), and runtime version. On resume, it ensures the workload is
-  restored into an identical environment, preventing hardware mismatches and
-  runtime failures.
+- **BuildDescriptor:** A JSON document that records the exact environment the snapshot was captured under. It is created in two parts during pause:
+  1. **When pause is requested:** `airuntime-service` captures the pod shape (container image digest, CPU/memory limits, entrypoint command, and volume mounts).
+  2. **When snapshot completes:** `sandbox-sr-operator` completes the descriptor with the node's hardware facts (GPU model, driver version, GPU count, and `runsc` runtime version).
+  
+  The completed `BuildDescriptor` is stored with the checkpoint record. On resume, `airuntime-service` reads this descriptor *before* reserving compute to guarantee the target node has an identical GPU model, driver, and runtime version.
 - **Checkpoint CSI driver** downloads the checkpoint from S3 object storage
   and mounts it to the restored pod on the assigned node before the container starts.
 
@@ -225,19 +225,12 @@ A resume executes across four components in sequence:
 permission, confirms the runtime is `Paused` and checks that the organization has
 funds.
 
-**2. Compatibility check (BuildDescriptor).** Before reserving anything, the service
-reads the checkpoint's **BuildDescriptor** from the checkpoint record and runs the
-descriptor's existing restorability checks, extended with the GPU block:
+**2. Compatibility check (BuildDescriptor):** `airuntime-service` reads the `BuildDescriptor` from the database to check if a compatible node exists in the region:
+- Matching GPU model and NVIDIA driver version.
+- Matching `runsc` build version.
+- Matching GPU count (1 GPU).
 
-- the descriptor format and runtime class are still supported by this region;
-- at least one node in the region has the recorded GPU model, driver version and
-  `runsc` version, because GPU state cannot be restored under a different driver or
-  `runsc` build;
-- the recorded GPU count matches the runtime (one GPU at launch).
-
-If any check fails, the resume is refused with `400 checkpoint_incompatible` and the
-runtime stays `Paused`. An incompatible checkpoint is therefore refused at the
-request, never after a GPU is reserved or a checkpoint is downloaded.
+If any check fails, the request is rejected with `400 checkpoint_incompatible`, leaving the runtime `Paused`.
 
 **3. Reservation (airuntime-service).** The service reserves a GPU through inventory,
 limited to nodes that match the **BuildDescriptor**'s GPU model, driver and `runsc`
@@ -358,6 +351,27 @@ Pause and resume are two new actions on an AIRuntime:
 |---|---|---|
 | `POST` | `/api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes/{airuntime_id}/pause` | Saves the runtime's memory, including GPU memory, releases the GPU and stops compute billing |
 | `POST` | `/api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes/{airuntime_id}/resume` | Restores the runtime on a free GPU of the same model and continues from where it was paused |
+
+### Database Schema (Existing Database)
+
+No new database is needed. Checkpoint metadata is stored directly within the existing `airuntime-service` PostgreSQL database by adding the `airuntime_checkpoints` table via standard migrations:
+
+```sql
+CREATE TABLE airuntime_checkpoints (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    airuntime_id UUID NOT NULL REFERENCES airuntimes(id) ON DELETE CASCADE,
+    storage_uri TEXT NOT NULL,
+    size_bytes BIGINT NOT NULL,
+    sha256 TEXT NOT NULL,
+    build_descriptor JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX idx_airuntime_checkpoints_airuntime_id ON airuntime_checkpoints(airuntime_id);
+```
+
+- **Foreign Key Cascade:** Directly references `airuntimes(id)` with `ON DELETE CASCADE`. When an AIRuntime is deleted, its checkpoint records are automatically removed.
+- **Fast Resume Compatibility Checks:** The `build_descriptor` JSONB column stores container specifications and GPU hardware details (GPU model, driver version, `runsc` version). On resume, `airuntime-service` inspects this column directly in milliseconds before placing reservations, eliminating any need to download checkpoints from S3 upfront.
 
 Both actions take no request body and return `202`. The work continues in the
 background, and the customer follows it through the runtime's status. Repeating a
