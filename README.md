@@ -261,6 +261,33 @@ Snapshots contain customer data (model weights, prompts, and memory context) and
 - **Access Control:** A snapshot can only be restored into its original runtime by authorized users who have permissions to manage that runtime.
 - **Audit Logging:** Every action (pause requested, paused, resume requested, resumed, failures, and deletion) is recorded in the platform audit log with the user's identity.
 
+## Implementation plan
+
+- **Increase the snapshot network link (infrastructure).** Upload speed, not the code, is
+  what makes pause slow today. The network path to S3 is 1 Gbps:
+  - **Upload (pause): ~40 MB/s.** Ceph writes every object 3 times (3× replication), so a
+    1 Gbps link gives only about a third of its speed to uploads. A 19 GB snapshot takes
+    **~8 minutes** to upload.
+  - **Download (resume): ~108 MB/s.** This already fills the 1 Gbps link. The same 19 GB
+    snapshot takes **~3 minutes** to download.
+  - Adding more parallel upload parts does not help (4 to 32 parts all stay at ~30–40 MB/s),
+    because the link is the limit.
+  - Larger snapshots are worse: a ~100 GB snapshot from a large-VRAM GPU takes ~45–55
+    minutes to upload, so any snapshot above ~25–30 GB fails today's 15-minute pause
+    timeout.
+
+  **Ask:** upgrade all three hops to 10 Gbps minimum (25 Gbps preferred): GPU nodes →
+  S3 gateway (RGW), RGW → Ceph OSDs, and the Ceph replication network between OSDs.
+  Upgrading only one hop leaves uploads at ~40 MB/s. Expected times after the upgrade
+  (estimates, to be confirmed by measuring):
+
+  | Snapshot | Today (1 Gbps) upload / download | 10 Gbps upload / download | 25 Gbps upload / download |
+  |---|---|---|---|
+  | 19 GB | ~8 min / ~3 min | ~1 min / ~30 s | ~30 s / ~30 s |
+  | 100 GB | ~50 min / ~15 min | ~3–5 min / ~2–3 min | ~1–2 min / ~2–3 min (disk-bound) |
+
+  At 25 Gbps the next limit is the GPU node's local disk (~0.64 GB/s write) and
+  compression CPU, not the network.
 
 ## Trade-offs
 
