@@ -54,11 +54,11 @@ The architecture is structured around three core components:
   processes with `cuda-checkpoint`, takes the container checkpoint via `runsc`,
   uploads the archive to S3 object storage, and rolls back if any step fails. On
   resume, it restores the GPU state onto the newly allocated card.
-- **BuildDescriptor:** A JSON document that records the exact environment the snapshot was captured under. It is created in two parts during pause:
-  1. **When pause is requested:** `airuntime-service` captures the pod shape (container image digest, CPU/memory limits, entrypoint command, and volume mounts).
-  2. **When snapshot completes:** `sandbox-sr-operator` completes the descriptor with the node's hardware facts (GPU model, driver version, GPU count, and `runsc` runtime version).
-  
-  The completed `BuildDescriptor` is stored with the snapshot record. On resume, `airuntime-service` reads this descriptor *before* reserving compute to guarantee the target node has an identical GPU model, driver, and runtime version.
+- **BuildDescriptor:** A metadata document that records the exact container configuration and hardware environment of the snapshot. It is created in two steps during pause:
+  1. **Pod Specs (by `airuntime-service`):** Captures the container image, CPU/memory limits, entrypoint command, and attached volumes.
+  2. **Node Hardware (by `sandbox-sr-operator`):** Records the physical GPU model, driver version, GPU count, and `runsc` version.
+
+  **On Resume:** `airuntime-service` inspects this descriptor directly from the database in milliseconds *before* placing any reservations. This ensures the target node has an identical GPU model, driver, and `runsc` version before reserving resources or downloading files from S3.
 - **Checkpoint CSI driver** downloads the checkpoint from S3 object storage
   and mounts it to the restored pod on the assigned node before the container starts.
 
