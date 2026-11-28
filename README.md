@@ -75,26 +75,14 @@ The platform supports two snapshot strategies:
   the archive small, and weights are reloaded upon resume.
 
 ```mermaid
-flowchart TD
-    subgraph ControlPlane["Control Plane (API & Database)"]
-        U["Customer"] -->|"1. POST /pause or /resume"| S["airuntime-service<br/>(API, Eligibility, GPU Reservation)"]
-        S -->|"2. Sets spec.paused / spec.restore"| CR["AIRuntime CR<br/>(airuntimes.airuntime.neevcloud.com)"]
-        S -->|"Billing events (PAUSE / RESUME)"| B["Billing Service"]
-    end
-
-    subgraph DataPlane["Regional Data Plane (airuntime-operator)"]
-        CR -->|"3. Watched by Controller & Reconciler"| AO["airuntime-operator<br/>(AIRuntime Reconciler)"]
-        AO -->|"4. Creates SnapshotJob CR"| SJ["SnapshotJob CR<br/>(snapshotjobs.sandbox.neevcloud.com)"]
-        AO -->|"Manages Pod & Service"| P["AIRuntime Pod<br/>(GPU Workload)"]
-    end
-
-    subgraph NodePlane["GPU Node (DaemonSet & Runtime)"]
-        SJ -->|"5. Reconciles SnapshotJob"| AG["sandbox-sr-operator<br/>(sandbox-snapshot-agent DaemonSet)"]
-        AG -->|"6. cuda-checkpoint + runsc checkpoint"| P
-        AG -->|"7. Uploads snapshot archive"| S3[("S3 Object Storage<br/>airuntime-snapshots bucket")]
-        S3 -->|"8. On resume: downloads checkpoint"| CSI["Checkpoint CSI Driver<br/>(checkpoint.csi.neev.io)"]
-        CSI -->|"Mounts checkpoint to restored pod"| P
-    end
+flowchart LR
+    U["Customer"] -->|"pause / resume"| S["airuntime-service<br/>API, eligibility,<br/>GPU reservation"]
+    S -->|"spec.paused / spec.restore<br/>on AIRuntime CR"| O["airuntime-operator<br/>pod, Service,<br/>creates SnapshotJob"]
+    O -->|"SnapshotJob CR"| N["sandbox-sr-operator<br/>SnapshotJobReconciler<br/>on the GPU node"]
+    N -->|"upload"| R[("Object storage<br/>airuntime-snapshots")]
+    R -->|"download if not local"| C["Checkpoint CSI driver<br/>on the target node"]
+    C -->|"checkpoint for runsc restore"| P["Restored pod"]
+    S -->|"PAUSE / RESUME,<br/>storage usage"| B["Billing"]
 ```
 
 ### Eligibility
