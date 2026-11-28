@@ -81,28 +81,34 @@ The lifecycle consists of two separate phases:
 ```mermaid
 flowchart LR
     subgraph CP["Control Plane (CP)"]
+        direction TB
         U["Customer"] -->|"POST /pause or /resume"| AS["airuntime-service<br/>(API, Eligibility, GPU Reservation)"]
         AS -->|"Sets spec.paused / spec.restore"| CR["AIRuntime CR"]
     end
 
-    subgraph DP["Data Plane (DP)"]
-        CR -->|"Watches CR"| AO["airuntime-operator<br/>(AIRuntime Reconciler)"]
-    end
+    subgraph DP["Data Plane (DP - Regional Kubernetes Cluster)"]
+        AO["airuntime-operator<br/>(AIRuntime Reconciler)"]
 
-    subgraph SourceNode["Source GPU Node (Pause)"]
-        AO -->|"1. Creates SnapshotJob CR"| SJ["SnapshotJob CR"]
-        SJ -->|"2. Reconciles"| AG["sandbox-sr-operator<br/>(sandbox-snapshot-agent DaemonSet)"]
-        AG -->|"3. Suspends CUDA & checkpoints"| P1["Source Pod"]
-        AG -->|"4. Uploads checkpoint"| S3
+        subgraph SourceNode["Source GPU Node (Pause)"]
+            direction TB
+            SJ["SnapshotJob CR"] -->|"Reconciles"| AG["sandbox-sr-operator<br/>(DaemonSet)"]
+            AG -->|"Suspends CUDA & checkpoints"| P1["Source Pod"]
+        end
+
+        subgraph TargetNode["Target GPU Node (Resume)"]
+            direction TB
+            CSI["Checkpoint CSI Driver<br/>(DaemonSet Plugin)"] -->|"Mounts volume before start"| P2["Restored Pod<br/>(runsc restore)"]
+        end
+
+        AO -->|"1. Creates SnapshotJob CR"| SJ
+        AO -->|"1. Schedules pod with CSI volume"| P2
     end
 
     S3[("S3 Object Storage<br/>airuntime-snapshots bucket")]
 
-    subgraph TargetNode["Target GPU Node (Resume)"]
-        AO -->|"1. Schedules pod"| P2["Restored Pod<br/>(runsc restore)"]
-        S3 -.->|"2. Downloads checkpoint when scheduled"| CSI["Checkpoint CSI Driver<br/>(checkpoint.csi.neev.io)"]
-        CSI -->|"3. Mounts volume before container starts"| P2
-    end
+    CR -->|"Watches CR"| AO
+    AG -->|"Uploads checkpoint"| S3
+    S3 -.->|"Downloads checkpoint when scheduled"| CSI
 ```
 
 ### Eligibility
