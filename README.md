@@ -196,32 +196,22 @@ are moved out of GPU memory before the snapshot:
 8. **Upload to S3.** The compressed checkpoint is streamed to the `airuntime-snapshots` S3 bucket.
 9. **Report & Completion.** `sandbox-sr-operator` records the GPU hardware metadata (model, driver, runsc version), checkpoint location, and KV cache Redis key, then marks `SnapshotJob` status as `Ready`. `airuntime-service` stores these details in the checkpoint record, where resume reads them. The container remains frozen until `airuntime-operator` deletes the pod.
 
-##### PyTorch, TensorFlow, Triton, Jupyter and Ubuntu-based workloads: suspend and checkpoint
+##### Standard Workloads (PyTorch, TensorFlow, Triton, Jupyter): Full Snapshot
 
-For these workloads, nothing is moved out of GPU memory first. The whole GPU memory,
-including model weights and any training state, is captured in the snapshot.
+For standard templates, the entire GPU memory state (including model weights, optimizer state, and training progress) is captured into the snapshot without requiring application code changes.
 
-1. **Pre-check.** `sandbox-sr-operator` confirms that the pod's memory limit has sufficient headroom to absorb the container's working set plus all GPU VRAM in use. It also confirms that the node has enough scratch disk space for the checkpoint archive. If either check fails, the job fails safely and the runtime continues running.
-2. **Freeze the container.** `sandbox-sr-operator` halts all user processes and threads in the container.
-3. **CUDA suspension.** `cuda-checkpoint` pauses all GPU tasks, copies all GPU VRAM into host RAM, and disconnects the container from the physical GPU.
-4. **runsc checkpoint.** Once GPU state is suspended, `sandbox-sr-operator` takes the memory checkpoint using `runsc checkpoint`.
-5. **Upload.** The checkpoint is compressed with zstd, streamed to the
-   `airuntime-snapshots` bucket as a multipart upload with a sha256, and kept as a local
-   copy on the node.
+1. **Pre-check:** Before touching the workload, `sandbox-sr-operator` confirms on the host node that:
+   - The pod's memory limit has sufficient headroom to absorb the container's working set plus all GPU VRAM copied into host RAM.
+   - The node has sufficient local scratch disk space to hold the uncompressed checkpoint directory.
+   
+   If either check fails, the job is rejected safely and the workload continues running without downtime.
+2. **Freeze the container:** `sandbox-sr-operator` halts all user processes and threads in the container.
+3. **CUDA suspension:** `cuda-checkpoint` pauses active GPU tasks, transfers all GPU VRAM into host RAM, and disconnects the container from the physical GPU.
+4. **runsc checkpoint:** Once the GPU state is suspended, `sandbox-sr-operator` captures the memory checkpoint using `runsc checkpoint`.
+5. **Upload to S3:** The checkpoint directory is compressed with zstd and streamed to the `airuntime-snapshots` S3 bucket as a multipart upload with sha256 verification.
+6. **Report & Completion:** `sandbox-sr-operator` records the hardware metadata (GPU model, driver version, `runsc` version) alongside the checkpoint URI, size, and sha256 checksum in the `SnapshotJob` status, marking it `Ready`. The container remains frozen until `airuntime-operator` terminates the pod to release the GPU.
 
-   This checkpoint carries the whole GPU memory, so it is large, and the upload is the
-   slowest part of the pause. Two changes are needed:
-   - **Agent:** send many parts in parallel, grow the part size with the checkpoint, and
-     use stronger compression.
-   - **Network:** give GPU nodes a faster, dedicated path to object storage. They
-     currently share a 1 Gbps link with other traffic.
-6. **Report.** The agent records the GPU model, driver version and `runsc` version,
-   together with the checkpoint's location, size and sha256, and marks the job `Ready`.
-   The container stays frozen until airuntime-operator deletes the pod.
-
-In both cases the agent passes `--cuda-checkpoint-path` to `runsc checkpoint`, so runsc
-runs the CUDA suspension itself immediately before it writes the checkpoint, within the
-same call. The order is always CUDA suspension first, then the runsc checkpoint.
+In both vLLM and standard workloads, `sandbox-sr-operator` passes `--cuda-checkpoint-path` to `runsc checkpoint`, ensuring CUDA suspension executes immediately prior to capturing container memory within the same execution cycle.
 
 #### Volume consistency
 
