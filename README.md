@@ -151,7 +151,7 @@ sequenceDiagram
     participant B as Object storage<br/>(airuntime-snapshots)
 
     U->>S: POST .../airuntimes/{id}/pause
-    S->>S: validate, Running → Pausing, checkpoint row, BuildDescriptor
+    S->>S: validate, Running → Pausing, create checkpoint record
     S->>O: spec.paused = true
     S-->>U: 202 Pausing
     O->>O: serving condition false (pod leaves Service)
@@ -163,7 +163,7 @@ sequenceDiagram
     A->>O: SnapshotJob Ready (location, size, sha256, GPU facts)
     O->>O: delete pod and GPU claim, phase Paused
     O->>S: status sync sees Paused
-    S->>S: complete BuildDescriptor, release reservation
+    S->>S: save checkpoint details, release GPU reservation
     S->>S: PAUSE to billing, audit
 ```
 
@@ -177,26 +177,37 @@ left the Service.
 CUDA suspension captures the whole workload as it is, including everything in GPU
 memory, without any change to the template.
 
+The order is: **pre-check → freeze → CUDA suspension → runsc checkpoint → upload →
+report**.
+
 1. **Pre-check.** The agent confirms that the pod's memory limit can hold the guest's
    memory plus the GPU memory in use, because the GPU memory is copied into the pod's
    memory. It also confirms that the node has enough scratch disk for the checkpoint.
    If either check fails, the job fails before the workload is touched.
 2. **Freeze.** The agent freezes the container (`ctr task pause` on the pod sandbox).
    From this point nothing in the container runs or writes to the volume.
-3. **Suspend CUDA.** For every process that holds a GPU context, NVIDIA
-   `cuda-checkpoint`:
-   - **locks** the process, waiting for its running GPU work to finish and blocking new
-     work;
-   - **checkpoints** the process, copying all of its GPU memory into the process's host
-     memory and releasing its GPU context and its handles to the card.
+3. **Suspend CUDA first.** The GPU state is detached before anything is checkpointed.
+   For every process in the container that holds a GPU context, the agent runs NVIDIA
+   `cuda-checkpoint`, which performs two actions in order:
+   1. **Lock.** The process's running GPU work is allowed to finish, and no new GPU work
+      can start.
+   2. **Checkpoint.** All of the process's GPU memory is copied into the process's own
+      host memory, and its GPU context and its handles to the GPU card are released.
 
-   After this step the container no longer depends on the physical GPU, so it can later
-   be restored onto any GPU of the same model and driver. This runs inside
-   `runsc checkpoint` through `--cuda-checkpoint-path`.
-4. **Checkpoint.** `runsc checkpoint --leave-running` writes the whole container (CPU
-   state, memory, and the GPU memory now held in host memory) to a local checkpoint
-   directory. Because of `--leave-running`, the frozen container is still present, so a
-   failed pause can be rolled back on the same GPU.
+   When this step completes, the GPU card holds nothing for the workload. Everything
+   that was in GPU memory is now ordinary host memory inside the container, and the
+   container no longer depends on the physical GPU. This is what allows the runtime to
+   be restored later onto any GPU of the same model and driver.
+4. **Then take the runsc checkpoint.** Only after every CUDA process is suspended does
+   the agent run `runsc checkpoint --leave-running`. Because the GPU state is already
+   in host memory, runsc captures the container like any CPU workload: its CPU state
+   and all of its memory, including the copied GPU memory, are written to a local
+   checkpoint directory. Because of `--leave-running`, the frozen container is still
+   present afterwards, so a failed pause can be rolled back on the same GPU.
+
+   The agent passes `--cuda-checkpoint-path` to `runsc checkpoint`, so runsc runs
+   step 3 itself immediately before writing the checkpoint, within the same call. The
+   order is always CUDA suspension first, then the runsc checkpoint.
 5. **Upload.** The checkpoint is compressed with zstd, streamed to the
    `airuntime-snapshots` bucket as a multipart upload with a sha256, and kept as a local
    copy on the node.
