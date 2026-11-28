@@ -133,10 +133,6 @@ A pause runs through four steps in order:
    - Compresses the snapshot and streams it directly to S3 object storage (`airuntime-snapshots` bucket), then marks the `SnapshotJob` status as `Ready`.
 4. **airuntime-operator & airuntime-service:** Once the `SnapshotJob` completes (`Ready`), `airuntime-operator` deletes the pod to release the GPU card. `airuntime-service` then stops compute billing, starts snapshot storage billing, and updates status to `Paused`.
 
-The snapshot process is driven by a single node-level Custom Resource that `sandbox-sr-operator` reconciles:
-
-- **`SnapshotJob` CR (`snapshotjobs.sandbox.neevcloud.com`):** Created by `airuntime-operator` on the GPU node. The node agent (`sandbox-sr-operator`) reconciles this job to suspend GPU state via `cuda-checkpoint`, run the container checkpoint via `runsc`, and stream the snapshot to S3 object storage. No separate freeze CR is required.
-
 #### Sequence
 
 The sequence below applies to every pausable runtime. For vLLM, the engine steps shown in
@@ -185,28 +181,6 @@ are moved out of GPU memory before the snapshot:
 
 - **Weights** go to the node-local model cache, with a copy in object storage (S3).
 - **KV cache** goes to Redis.
-
-The snapshot then holds only the small state that remains. Because the weights are not
-in the snapshot, a resume on another node first downloads them from S3 into that node's
-cache (see Resume flow, step 4).
-
-```mermaid
-sequenceDiagram
-    participant A as sandbox-snapshot-agent<br/>(GPU node)
-    participant V as vLLM engine
-    participant R as Redis
-    participant S3 as Object storage (S3)
-
-    A->>A: 1. pre-check (headroom & scratch disk)
-    A->>V: 2. /pause (drain in-flight requests)
-    V->>R: 3. offload KV cache
-    A->>V: 4. /sleep?level=2 (discard weights & KV cache from GPU)
-    A->>A: 5. freeze container
-    A->>A: 6. CUDA suspension (cuda-checkpoint)
-    A->>A: 7. runsc checkpoint
-    A->>S3: 8. upload checkpoint
-    A->>A: 9. report, job Ready
-```
 
 1. **Pre-check.** Before touching the workload, `sandbox-sr-operator` performs safety validations on the node:
    - **Pod Memory Headroom:** Verifies that the pod's configured memory limit has sufficient headroom to absorb the container's working set plus the GPU VRAM copied into host RAM without triggering an OOM kill;
