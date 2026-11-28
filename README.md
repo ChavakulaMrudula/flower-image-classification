@@ -125,8 +125,8 @@ For a runtime to support pause and resume, it must meet the following core requi
 A pause runs through four steps in order:
 
 1. **airuntime-service (Control Plane):** When the user triggers Pause via the API (`POST .../pause`), the service verifies that the runtime is running and pausable. It then updates the Kubernetes cluster by patching the `AIRuntime` custom resource (`AIRuntime` CR) with `spec.paused: true`.
-2. **airuntime-operator (Data Plane):** The operator continuously watches the `AIRuntime` CR. As soon as it sees `spec.paused: true`, it retrieves the running pod's details (such as node name, container ID, and memory limits) and creates a `SnapshotJob` CR assigned to that pod's GPU node.
-3. **sandbox-snapshot-agent (`sandbox-sr-operator` DaemonSet):** Runs on the GPU worker node and reconciles the `SnapshotJob` CR:
+2. **airuntime-operator (Data Plane):** The operator continuously watches the `AIRuntime` CR via the Kubernetes API server. Upon detecting `spec.paused: true`, it inspects the running pod's details (node name, container ID, and memory limits) and creates a `SnapshotJob` CR in the Kubernetes API server, targeted to that pod's physical GPU node (`spec.nodeName`).
+3. **sandbox-snapshot-agent (`sandbox-sr-operator` DaemonSet):** Running as a DaemonSet on every GPU worker node, the agent watches the Kubernetes API server for `SnapshotJob` CRs assigned to its node. Once it detects the job, it immediately reconciles it locally:
    - First, freezes the container so nothing writes to disk during the capture.
    - Invokes `cuda-checkpoint` to suspend active CUDA processes and copy GPU VRAM into host RAM, closing GPU driver handles so the container is fully detached from the physical card.
    - Executes `runsc checkpoint` to dump the CPU state and memory pages into a local snapshot directory.
@@ -221,6 +221,13 @@ For standard templates, the entire GPU memory state (including model weights, op
      2. **Reload Model Weights:** `sandbox-sr-operator` reloads the model weights directly from the local node cache in under 1 second.
      3. **Resume Engine:** `sandbox-sr-operator` restarts the vLLM scheduler to resume processing tokens and serving requests.
 6. **Return to Service:** Once the pod `/health` endpoint returns 200 OK, `airuntime-operator` reconnects the pod to Service endpoints to receive traffic, and `airuntime-service` sets status to `Running`.
+
+### Snapshot Network & Transfer Optimization
+
+To make pause and resume fast for larger workloads (such as 19 GB–40 GB full snapshots), the network link limit between the GPU worker nodes and the S3 storage endpoint must be increased:
+
+- **Current Measured Baseline:** Upload speed is currently constrained at ~40 MB/s, causing a 19 GB snapshot to take several minutes to upload. Download speed currently reaches ~108 MB/s.
+- **Link Speed Upgrade:** Upgrading the network link limit (e.g., to 10 Gbps dedicated throughput to S3) will make snapshot uploads and downloads significantly faster, drastically reducing pause hold times and accelerating workload resume.
 
 ### API
 
