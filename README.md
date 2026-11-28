@@ -217,8 +217,8 @@ sequenceDiagram
 3. **Offload the KV cache to Redis.** vLLM saves its active KV cache into regional Redis storage. This empties the cache from memory so the snapshot stays very small, while keeping the cache ready to reload on resume.
 4. **Sleep the engine.** `sandbox-sr-operator` calls `/sleep?level=2`. vLLM frees the model weights and KV cache from GPU memory (since model weights are already saved on disk). The engine process stays alive in sleep mode, using almost no GPU memory (<500MB).
 5. **Freeze the container.** `sandbox-sr-operator` halts all user processes and threads in the container.
-6. **CUDA suspension.** For every process in the container that holds a GPU context, NVIDIA `cuda-checkpoint` locks the process, copies the minimal residual GPU state into host memory, and closes handles to `/dev/nvidia*`. The container is now detached from the GPU.
-7. **runsc checkpoint.** `sandbox-sr-operator` runs `runsc checkpoint --leave-running`. Because weights and KV cache were excluded from GPU memory, the captured memory state is small (comparable to a CPU container).
+6. **CUDA suspension.** `cuda-checkpoint` pauses all GPU tasks, copies the remaining GPU memory into host RAM, and disconnects the container from the physical GPU.
+7. **runsc checkpoint.** Once GPU state is suspended, `sandbox-sr-operator` takes the memory checkpoint using `runsc checkpoint`.
 8. **Upload to S3.** The compressed checkpoint is streamed to the `airuntime-snapshots` S3 bucket.
 9. **Report & Completion.** `sandbox-sr-operator` records the GPU hardware metadata (model, driver, runsc version), checkpoint location, and KV cache Redis key, then marks `SnapshotJob` status as `Ready`. `airuntime-service` stores these details in the checkpoint record, where resume reads them. The container remains frozen until `airuntime-operator` deletes the pod.
 
@@ -229,8 +229,8 @@ including model weights and any training state, is captured in the snapshot.
 
 1. **Pre-check.** `sandbox-sr-operator` confirms that the pod's memory limit has sufficient headroom to absorb the container's working set plus all GPU VRAM in use. It also confirms that the node has enough scratch disk space for the checkpoint archive. If either check fails, the job fails safely and the runtime continues running.
 2. **Freeze the container.** `sandbox-sr-operator` halts all user processes and threads in the container.
-3. **CUDA suspension.** For every process holding a GPU context, NVIDIA `cuda-checkpoint` locks the process, copies all GPU VRAM directly into the process's host memory, and closes driver handles (`/dev/nvidia*`). The GPU card is now detached and holds nothing for the workload.
-4. **runsc checkpoint.** `sandbox-sr-operator` runs `runsc checkpoint --leave-running`. runsc writes the container's CPU state and memory (now containing the copied GPU VRAM) to the local checkpoint directory. Because of `--leave-running`, the frozen container remains intact for rollback if needed.
+3. **CUDA suspension.** `cuda-checkpoint` pauses all GPU tasks, copies all GPU VRAM into host RAM, and disconnects the container from the physical GPU.
+4. **runsc checkpoint.** Once GPU state is suspended, `sandbox-sr-operator` takes the memory checkpoint using `runsc checkpoint`.
 5. **Upload.** The checkpoint is compressed with zstd, streamed to the
    `airuntime-snapshots` bucket as a multipart upload with a sha256, and kept as a local
    copy on the node.
