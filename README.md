@@ -131,7 +131,7 @@ A pause runs through four steps in order:
    - Invokes `cuda-checkpoint` to suspend active CUDA processes and copy GPU VRAM into host RAM, closing GPU driver handles so the container is fully detached from the physical card.
    - Executes `runsc checkpoint` to dump the CPU state and memory pages into a local snapshot directory.
    - Compresses the snapshot and streams it directly to S3 object storage (`airuntime-snapshots` bucket), then marks the `SnapshotJob` status as `Ready`.
-4. **airuntime-operator & airuntime-service:** Once the `SnapshotJob` completes (`Ready`), `airuntime-operator` deletes the pod to release the GPU card. `airuntime-service` then stops compute billing, starts snapshot storage billing, and updates status to `Paused`.
+4. **airuntime-operator & airuntime-service:** Once the `SnapshotJob` completes (`Ready`), `airuntime-operator` deletes the pod to release the GPU card, and `airuntime-service` updates status to `Paused`.
 
 #### Sequence
 
@@ -214,9 +214,11 @@ For standard templates, the entire GPU memory state (including model weights, op
 
 ### Resume flow and scheduling
 
-A resume moves through the same components in reverse: airuntime-service checks and
-reserves, the airuntime-operator rebuilds the pod, the checkpoint CSI driver delivers
-the checkpoint, and the SnapshotJobReconciler restores the GPU state.
+A resume executes across four components in sequence:
+1. **`airuntime-service`** verifies eligibility, checks hardware compatibility, and reserves a matching GPU in the region.
+2. **`airuntime-operator`** schedules the restored pod onto the reserved GPU node.
+3. **`Checkpoint CSI driver`** downloads and mounts the memory checkpoint on the node before container launch. For vLLM workloads, it also mounts the model weights volume into the pod so the engine can reload them directly from local disk.
+4. **`sandbox-sr-operator`** restores the GPU state onto the assigned GPU and resumes workload execution.
 
 **1. Request (airuntime-service).** The user clicks **Resume**, which calls
 `POST .../airuntimes/{airuntime_id}/resume`. airuntime-service verifies the caller's
@@ -405,81 +407,6 @@ removed. The Service and public IP are kept while the runtime is paused, so the
 endpoint URL does not change. While paused, new connections are refused, and after
 resume clients reconnect to the same address.
 
-### Checkpoint lifecycle
-
-Checkpoints live in the region's object storage (Ceph RGW), in a dedicated
-`airuntime-snapshots` bucket, separate from the sandbox bucket so that quotas and
-lifecycle rules are independent. A checkpoint never leaves its region and can only be
-restored there.
-
-Each runtime keeps one checkpoint; a new pause replaces the previous one only after
-the new one is stored. A checkpoint is kept for as long as the runtime is paused,
-with no expiry, and is deleted 30 minutes after a successful resume, which leaves
-room to recover if the workload fails right after resuming. The node's local copy is
-removed after 24 hours or when the node's disk fills. When the runtime is deleted,
-its checkpoint, its local copy and, for a light snapshot, its KV cache in Redis are
-deleted with it.
-
-A checkpoint does not survive a change of driver or `runsc` version and cannot be
-converted. Because the BuildDescriptor records both, every resume is checked against
-them up front, and operations can count the paused runtimes that depend on each
-version before an upgrade. Node pools are upgraded one at a time, and a pool on the
-old versions is kept in the region until every paused runtime that needs it has
-resumed. An alert warns when a planned upgrade would leave a checkpoint without a
-compatible node.
-
-### Reuse of the sandbox snapshot path
-
-The pause and resume flows above reuse three components that sandboxes already run in
-production: the SnapshotJob and SnapshotJobReconciler, the BuildDescriptor, and the
-checkpoint CSI driver with its restore gate. The BuildDescriptor and the CSI driver
-are described where they are used, in the pause and resume flows. This section
-summarises the changes to the SnapshotJob and its reconciler.
-
-#### SnapshotJob CR and SnapshotJobReconciler (sandbox-sr-operator)
-
-Today, a sandbox pause creates a `SnapshotJob` CR (`snapshotjobs.sandbox.neevcloud.com`),
-and the `sandbox-sr-operator` (running as the `sandbox-snapshot-agent` DaemonSet on the
-node) checkpoints the container with `runsc checkpoint`, uploads it through the snapshot
-store with compression and a checksum, and reports the result on the job. It already
-handles retries after an interrupted capture, memory checks before a capture, and
-cleanup of stored objects when the job is deleted. aiagent-service mirrors the job's
-status into its own snapshot records.
-
-AIRuntime uses the same SnapshotJob resource and the same node reconciler. The
-airuntime-operator creates the job, and airuntime-service mirrors its status into a
-new `airuntime_checkpoints` table in the same way aiagent-service does for sandboxes.
-The job gains a few optional fields: a capture profile (`standard` or `vllm`), the
-vLLM control endpoint, a deadline, and the list of GPU processes to restore. A job
-without them is processed as before, so sandbox pauses are unaffected. The
-reconciler gains the GPU steps around its existing checkpoint call (vLLM quiesce and sleep,
-`cuda-checkpoint`, freeze, rollback), a restore mode that runs `cuda-checkpoint`
-restore after `runsc restore`, and a pre-warm mode for vLLM weights.
-
-#### What is GPU-specific
-
-The GPU-specific parts are the `cuda-checkpoint` steps before the checkpoint and after
-the restore, the freeze until pod deletion, the rollback that restores GPU state onto
-the same GPU, the light snapshot for vLLM with its weights pre-warm, the GPU block in the
-descriptor, GPU-aware placement on resume, and the pause and resume API, eligibility
-and storage billing on the control plane.
-
-### Billing
-
-A runtime is charged for compute while `Running` and while `Pausing`, because the GPU
-is held until the upload completes. No compute is charged while `Paused` or
-`Resuming`. In those states, the customer pays only for checkpoint storage, charged
-per GB-month on the stored checkpoint size.
-
-Pause and resume reuse the existing `PAUSE` and `RESUME` billing events, so compute
-billing needs no new event type. Checkpoint storage is a new usage type, metered
-hourly. Events carry the custom resource's generation and the time of the transition,
-and billing applies an event only if it is newer than the last one applied for that
-runtime, so events that arrive out of order cannot reopen a closed charge. Deleting a
-runtime in any pause state closes its storage charge, a late `Paused` event that
-arrives after a delete is ignored, a failed pause leaves billing unchanged, and a
-preemption during a pause wins over the pause.
-
 ### Security and tenancy
 
 A checkpoint contains the customer's model weights, prompts and KV cache, and is
@@ -529,56 +456,6 @@ pod setup that pause needs (the restore gate, the serving readiness condition an
 `cuda-checkpoint` tool), and then become pausable if they meet the eligibility rules.
 No runtime is restarted by this change.
 
-## Launch constraints
-
-Each known limitation is either handled by the design or excluded at launch.
-
-- **Restoring on a different GPU card** is handled: the GPU state is suspended with
-  `cuda-checkpoint` before the checkpoint, so it is not tied to one card.
-- **Multi-GPU runtimes** are excluded at launch through eligibility.
-- **A change of GPU count** is excluded: the descriptor pins the GPU count, and resume
-  only places on the same count.
-- **Multi-process vLLM** (API server and engine in separate processes) is handled: the
-  engine is paused through its control API before the checkpoint and resumed after,
-  and every process holding a GPU context is suspended and restored.
-- **Host memory sizing** is handled: the pod must have room for the GPU memory copied
-  into it, checked at eligibility and again on the node before the capture.
-- **Volume consistency** is handled: the container is frozen until the pod is deleted,
-  and only unshared volumes are eligible.
-- **CUDA graphs**, which do not survive a restore on another card, are handled by
-  running pausable vLLM templates in eager mode.
-- **Different GPU models, drivers or regions** are excluded, as in the non-goals.
-
-## Implementation stories
-
-1. **airuntime-service: API, statuses and eligibility.** Pause and resume endpoints,
-   the new statuses, eligibility stored on each runtime, checkpoint records and audit
-   entries. Done when the e2e tests for pause, resume, refusals and delete pass in
-   staging.
-2. **Shared BuildDescriptor.** Move the descriptor to a shared package and add the GPU
-   block. Done when sandbox tests pass unchanged and a descriptor with a GPU block
-   round-trips.
-3. **Pod setup and templates.** Restore gate, serving readiness condition and
-   `cuda-checkpoint` tool on pausable pods, and the vLLM template changes. Done when a
-   new runtime serves with the condition true and stops receiving traffic when it is
-   false.
-4. **Capture in the SnapshotJobReconciler.** GPU capture, full and light snapshot, freeze and
-   rollback. Done when a standard and a vLLM runtime are captured in staging and a
-   fault at every step leaves the runtime running on its GPU.
-5. **Restore in the SnapshotJobReconciler.** GPU restore, vLLM reload and weights
-   pre-warm. Done when a runtime resumes on another GPU of the same model and a vLLM
-   runtime returns the same output before and after.
-6. **airuntime-operator.** Pause, GPU release, restore with the CSI gate, shape check
-   and return to service. Done when a runtime is paused and resumed on another node in
-   staging and every failure path ends in `Running` or `Paused`.
-7. **Billing.** Storage usage type and event ordering. Done when tests cover delete in
-   every pause state, a late event after delete and a failed pause.
-8. **Console.** Pause and resume actions, the disabled button with its reason, and
-   the stage display.
-9. **Observability.** Metrics, traces, dashboard and alerts.
-10. **Snapshot network upgrade.** Done when the measured upload rate is recorded and
-    the size budget is raised without a code change.
-
 ## Trade-offs
 
 Holding the GPU until the upload finishes means a paused runtime is never lost to a
@@ -599,7 +476,7 @@ behaviour.
 
 ## Open questions
 
-- What is the checkpoint storage price per GB-month? (billing)
+- What is the checkpoint storage price per GB-month?
 - Is a queued resume needed at GA? (product)
 - Do current GPU SKUs give enough pod memory for the pause, and if not, which SKUs
   change? (inventory and product)
