@@ -79,27 +79,27 @@ The lifecycle consists of two separate phases:
 2. **Resume Phase (Download from S3 via CSI Driver):** Later, when the user requests resume, `airuntime-service` reserves a compatible GPU, and `airuntime-operator` rebuilds the pod on the target node. The **Checkpoint CSI driver** then downloads the checkpoint from S3 and mounts it before the container starts, allowing `runsc restore` to resume the workload.
 
 ```mermaid
-flowchart TD
+flowchart LR
     subgraph CP["Control Plane (CP)"]
         U["Customer"] -->|"POST /pause or /resume"| AS["airuntime-service<br/>(API, Eligibility, GPU Reservation)"]
         AS -->|"Sets spec.paused / spec.restore"| CR["AIRuntime CR"]
     end
 
-    subgraph DP["Data Plane (DP) - Regional Operator"]
+    subgraph DP["Data Plane (DP)"]
         CR -->|"Watches CR"| AO["airuntime-operator<br/>(AIRuntime Reconciler)"]
+    end
+
+    subgraph SourceNode["Source GPU Node (Pause)"]
+        AO -->|"1. Creates SnapshotJob CR"| SJ["SnapshotJob CR"]
+        SJ -->|"2. Reconciles"| AG["sandbox-sr-operator<br/>(sandbox-snapshot-agent DaemonSet)"]
+        AG -->|"3. Suspends CUDA & checkpoints"| P1["Source Pod"]
+        AG -->|"4. Uploads checkpoint"| S3
     end
 
     S3[("S3 Object Storage<br/>airuntime-snapshots bucket")]
 
-    subgraph SourceNode["Source GPU Node (Pause Flow)"]
-        AO -->|"1. Creates SnapshotJob CR"| SJ["SnapshotJob CR"]
-        SJ -->|"2. Reconciles"| AG["sandbox-sr-operator<br/>(sandbox-snapshot-agent DaemonSet)"]
-        AG -->|"3. Suspends CUDA & checkpoints"| P1["Source Pod"]
-        AG -->|"4. Uploads checkpoint archive"| S3
-    end
-
-    subgraph TargetNode["Target GPU Node (Resume Flow)"]
-        AO -->|"1. Schedules pod on target node"| P2["Restored Pod<br/>(runsc restore)"]
+    subgraph TargetNode["Target GPU Node (Resume)"]
+        AO -->|"1. Schedules pod"| P2["Restored Pod<br/>(runsc restore)"]
         S3 -.->|"2. Downloads checkpoint when scheduled"| CSI["Checkpoint CSI Driver<br/>(checkpoint.csi.neev.io)"]
         CSI -->|"3. Mounts volume before container starts"| P2
     end
