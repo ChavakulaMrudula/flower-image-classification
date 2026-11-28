@@ -125,13 +125,13 @@ For a runtime to support pause and resume, it must meet the following core requi
 A pause runs through four steps in order:
 
 1. **airuntime-service (Control Plane):** When the user triggers Pause via the API (`POST .../pause`), the service verifies that the runtime is running and pausable. It then updates the Kubernetes cluster by patching the `AIRuntime` custom resource (`AIRuntime` CR) with `spec.paused: true`.
-2. **airuntime-operator (Data Plane):** The operator continuously watches the `AIRuntime` CR via the Kubernetes API server. Upon detecting `spec.paused: true`, it inspects the running pod's details (node name, container ID, and memory limits) and creates a `SnapshotJob` CR in the Kubernetes API server, targeted to that pod's physical GPU node (`spec.nodeName`).
-3. **sandbox-snapshot-agent (`sandbox-sr-operator` DaemonSet):** Running as a DaemonSet on every GPU worker node, the agent watches the Kubernetes API server for `SnapshotJob` CRs assigned to its node. Once it detects the job, it immediately reconciles it locally:
+2. **airuntime-operator (Data Plane):** The operator continuously watches the `AIRuntime` CR via the Kubernetes API server. Upon detecting `spec.paused: true`, it inspects the running pod's details (node name, container ID, and memory limits) and creates a `SnapshotJob` CR in the Kubernetes API server.
+3. **sandbox-snapshot-agent (`sandbox-sr-operator` DaemonSet):** Running as a DaemonSet on every GPU worker node, the agent watches the Kubernetes API server for `SnapshotJob` CRs . Once it detects the job, it immediately reconciles it locally:
    - First, freezes the container so nothing writes to disk during the capture.
    - Invokes `cuda-checkpoint` to suspend active CUDA processes and copy GPU VRAM into host RAM, closing GPU driver handles so the container is fully detached from the physical card.
    - Executes `runsc checkpoint` to dump the CPU state and memory pages into a local snapshot directory.
    - Compresses the snapshot and streams it directly to S3 object storage (`airuntime-snapshots` bucket), then marks the `SnapshotJob` status as `Ready`.
-4. **airuntime-operator & airuntime-service:** Once the `SnapshotJob` completes (`Ready`), `airuntime-operator` deletes the pod to release the GPU card, and `airuntime-service` updates status to `Paused`.
+4. **airuntime-operator & airuntime-service:** Once the `SnapshotJob` completes (`Ready`), `airuntime-operator` deletes the pod , and `airuntime-service` updates status to `Paused`.
 
 #### Sequence
 
@@ -163,13 +163,34 @@ sequenceDiagram
     S->>S: save checkpoint details, release GPU reservation
     S->>S: PAUSE to billing, audit
 ```
+#### Snapshot Execution Strategy
 
+The agent on the node does not guess what is inside the container. Instead, `airuntime-operator` passes declarative instructions directly inside the `SnapshotJob` CR spec:
+
+```yaml
+spec:
+  nodeName: "stg-nc-workload1-worker-3"  # Target GPU node assigned to execute the job
+  podName: "airuntime-xyz"
+  containerID: "containerd://..."
+  profile: "vllm"                        # Strategy: "vllm" (Light Snapshot) or "standard" (Full)
+  vllmPort: 8000                         # Control port for sleep mode (vLLM only)
+```
+
+**How `sandbox-sr-operator` behaves based on `spec.profile`:**
+- **When `profile: "vllm"`:** The agent calls the pod's internal control endpoint on `vllmPort` to enter sleep mode (level 2). This frees model weights and drops temporary KV cache, reducing GPU VRAM below 500 MB before the snapshot is taken.
+- **When `profile: "standard"` (PyTorch, TensorFlow, Jupyter):** The agent skips sleep mode entirely. It directly freezes the container, invokes `cuda-checkpoint` to suspend active GPU state into host RAM, and captures the full memory snapshot.
+
+**How `sandbox-sr-operator` reports completion:**
+Once the snapshot archive is uploaded to S3, `sandbox-sr-operator` detects the local node's hardware facts and updates the `SnapshotJob` status:
+- Injects hardware metadata into `build_descriptor` (GPU model, driver version, GPU count, and `runsc` build).
+- Records the S3 storage URI, archive size, and sha256 checksum.
+- Sets `status.phase = Ready` so `airuntime-operator` can delete the pod and release the physical GPU.
 #### How the snapshot is taken
 
-The snapshot is taken by the sandbox-snapshot-agent on the runtime's GPU node, inside
-one SnapshotJob, after airuntime-operator has removed the pod from the Service.
+The snapshot process varies depending on the workload:
 
-How the snapshot is taken depends on the workload. For vLLM, the engine is put to sleep (level 2) to free model weights and KV cache from GPU memory before checkpointing. For PyTorch, TensorFlow, Triton, Jupyter and Ubuntu-based workloads, the whole GPU memory is captured as it is.
+- **vLLM:** The engine is put into sleep mode (level 2) to offload model weights and KV cache from GPU memory before checkpointing.
+- **PyTorch, TensorFlow, Triton, Jupyter, and Ubuntu-based workloads:** The GPU memory state is captured as it is, without first offloading model weights or KV cache.
 
 ##### vLLM workloads: Sleep, then suspend and checkpoint
 
@@ -184,22 +205,21 @@ The GPU memory of a vLLM runtime consists almost entirely of model weights and K
 5. **CUDA Suspension:** `cuda-checkpoint` pauses active GPU tasks, copies the small remaining CUDA context into host RAM, and disconnects the container from the physical GPU.
 6. **runsc Checkpoint:** Once the GPU is disconnected, `sandbox-sr-operator` takes the lightweight memory snapshot using `runsc checkpoint`.
 7. **Upload to S3:** The compressed checkpoint is uploaded to the S3 snapshot bucket.
-8. **Report & Completion:** `sandbox-sr-operator` records the hardware metadata, checkpoint location, and snapshot status as `Ready` on the `SnapshotJob`. The container remains frozen until `airuntime-operator` terminates the pod to release the GPU.
+8. **Report & Completion:** `sandbox-sr-operator` records the hardware metadata, checkpoint location, and snapshot status as `Ready` on the `SnapshotJob`. 
 
 ##### Standard Workloads (PyTorch, TensorFlow, Triton, Jupyter): Full Snapshot
 
-For standard templates, the entire GPU memory state (including model weights, optimizer state, and training progress) is captured into the snapshot without requiring application code changes.
+For standard templates, the entire GPU memory state (including model weights, optimizer state, and training progress) is captured into the snapshot.
 
 1. **Pre-check:** Before touching the workload, `sandbox-sr-operator` confirms on the host node that:
-   - The pod's memory limit has sufficient headroom to absorb the container's working set plus all GPU VRAM copied into host RAM.
-   - The node has sufficient local scratch disk space to hold the uncompressed checkpoint directory.
-   
+   -  **Sufficient Memory:** The pod must have enough available memory to handle its normal container workload along with the additional GPU memory (VRAM) copied into host RAM during checkpointing.
+   - **Sufficient Disk Space:** The GPU node must have enough local scratch disk space to store the complete checkpoint data before it is uploaded to S3.
    If either check fails, the job is rejected safely and the workload continues running without downtime.
 2. **Freeze the container:** `sandbox-sr-operator` halts all user processes and threads in the container.
 3. **CUDA suspension:** `cuda-checkpoint` pauses active GPU tasks, transfers all GPU VRAM into host RAM, and disconnects the container from the physical GPU.
 4. **runsc checkpoint:** Once the GPU state is suspended, `sandbox-sr-operator` captures the memory checkpoint using `runsc checkpoint`.
 5. **Upload to S3:** The checkpoint directory is compressed with zstd and streamed to the `airuntime-snapshots` S3 bucket as a multipart upload with sha256 verification.
-6. **Report & Completion:** `sandbox-sr-operator` records the hardware metadata (GPU model, driver version, `runsc` version) alongside the checkpoint URI, size, and sha256 checksum in the `SnapshotJob` status, marking it `Ready`. The container remains frozen until `airuntime-operator` terminates the pod to release the GPU.
+6. **Report & Completion:** `sandbox-sr-operator` records the hardware metadata (GPU model, driver version, `runsc` version) alongside the checkpoint URI, size, and sha256 checksum in the `SnapshotJob` status, marking it `Ready`.
 
 
 ### Resume flow and scheduling
@@ -210,16 +230,15 @@ For standard templates, the entire GPU memory state (including model weights, op
 4. **Pod Creation & Checkpoint Delivery:** `airuntime-operator` schedules the restored pod onto the reserved node. Before the container starts, both the checkpoint and model weights are downloaded onto the node:
    - **Model weights (vLLM only):** If the node cache does not have them, the validated model weights are downloaded into the node cache before container start.
    - **Checkpoint:** The Checkpoint CSI driver downloads the checkpoint from S3, verifies its sha256, and mounts it before container start.
-
    `runsc restore` then starts the container from the mounted checkpoint.
 5. **GPU State Restoration & Workload Resume:**
    Once `runsc restore` starts the container processes in memory, `sandbox-sr-operator` on the target GPU node reconnects them to the newly allocated GPU:
    - **Standard Workloads (PyTorch, TensorFlow, Triton, Jupyter):**
      - `sandbox-sr-operator` runs `cuda-checkpoint --action restore`, which copies the GPU memory pages from host RAM directly into the physical GPU's VRAM and unlocks the processes. The workload immediately continues execution from where it left off.
    - **vLLM Workloads:**
-     1. **Reconnect GPU Context:** `sandbox-sr-operator` reconnects the vLLM processes to the new physical GPU.
-     2. **Reload Model Weights:** `sandbox-sr-operator` reloads the model weights directly from the local node cache in under 1 second.
-     3. **Resume Engine:** `sandbox-sr-operator` restarts the vLLM scheduler to resume processing tokens and serving requests.
+       - **Restore GPU Connection:** `sandbox-sr-operator` runs `cuda-checkpoint --action restore` to reconnect the container to the newly allocated GPU.
+       - **Wake Up & Reload Weights:** Wakes the vLLM engine from sleep mode and reloads model weights directly from the local node cache into GPU memory in under 1 second.
+       - **Resume Engine:** Resumes the vLLM scheduler so the model immediately starts answering inference queries.
 6. **Return to Service:** Once the pod `/health` endpoint returns 200 OK, `airuntime-operator` reconnects the pod to Service endpoints to receive traffic, and `airuntime-service` sets status to `Running`.
 
 ### Snapshot Network & Transfer Optimization
