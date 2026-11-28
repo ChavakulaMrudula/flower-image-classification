@@ -95,8 +95,6 @@ flowchart LR
         R -.->|"3. downloads checkpoint"| C["Checkpoint CSI driver<br/>(target GPU node)"]
         C -->|"4. mounts volume before start"| P
     end
-
-    S -->|"Billing events"| B["Billing"]
 ```
 
 ### Eligibility
