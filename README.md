@@ -217,7 +217,11 @@ For standard templates, the entire GPU memory state (including model weights, op
 1. **User Request & Validation:** The user triggers Resume (`POST .../airuntimes/{id}/resume`). `airuntime-service` checks user permissions and verifies the runtime is `Paused`.
 2. **Compatibility check:** `airuntime-service` checks the snapshot's `BuildDescriptor` in the database to confirm a matching node exists (same GPU model, driver version, and `runsc` build). If incompatible, the request is rejected with `400 checkpoint_incompatible`.
 3. **GPU Reservation:** `airuntime-service` reserves a matching GPU via inventory (preferring the node it was paused on), updates status to `Resuming`, and sets `spec.restore` on the `AIRuntime` CR.
-4. **Pod Creation & Checkpoint Delivery:** `airuntime-operator` schedules the restored pod onto the reserved node. Before the container starts, the Checkpoint CSI driver stages the checkpoint on the node (and ensures model weights are available in the node cache for vLLM). `runsc restore` then starts the container with its saved memory.
+4. **Pod Creation & Checkpoint Delivery:** `airuntime-operator` schedules the restored pod onto the reserved node. Before the container starts:
+   - **Model weights (vLLM only):** if the node cache does not have them, they are downloaded from `s3://validated-models/<model_id>/` into the node cache.
+   - **Checkpoint:** the Checkpoint CSI driver downloads `s3://airuntime-snapshots/<namespace>/<airuntime_id>/<snapshotjob_name>.tar.zst`, verifies its sha256 and mounts it.
+
+   `runsc restore` then starts the container from the mounted checkpoint.
 5. **GPU State Restoration & Workload Resume:**
    - **Standard Workloads:** `cuda-checkpoint --action restore` restores full GPU VRAM and CUDA context directly onto the newly allocated GPU, and execution continues immediately.
    - **vLLM Workloads (Approach B):**
