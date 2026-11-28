@@ -92,7 +92,8 @@ flowchart LR
         subgraph SourceNode["Source GPU Node (Pause)"]
             direction TB
             SJ["SnapshotJob CR"] -->|"Reconciles"| AG["sandbox-sr-operator<br/>(DaemonSet)"]
-            AG -->|"Suspends CUDA & checkpoints"| P1["Source Pod"]
+            AG -->|"1. cuda-checkpoint<br/>(Suspend CUDA & copy VRAM to RAM)"| P1["Source Pod"]
+            P1 -->|"2. runsc checkpoint<br/>(Capture CPU state & RAM)"| CKPT["Local Checkpoint"]
         end
 
         subgraph TargetNode["Target GPU Node (Resume)"]
@@ -100,14 +101,14 @@ flowchart LR
             CSI["Checkpoint CSI Driver<br/>(DaemonSet Plugin)"] -->|"Mounts volume before start"| P2["Restored Pod<br/>(runsc restore)"]
         end
 
-        AO -->|"1. Creates SnapshotJob CR"| SJ
-        AO -->|"1. Schedules pod with CSI volume"| P2
+        AO -->|"Creates SnapshotJob CR"| SJ
+        AO -->|"Schedules pod with CSI volume"| P2
     end
 
     S3[("S3 Object Storage<br/>airuntime-snapshots bucket")]
 
     CR -->|"Watches CR"| AO
-    AG -->|"Uploads checkpoint"| S3
+    CKPT -->|"3. Streams checkpoint"| S3
     S3 -.->|"Downloads checkpoint when scheduled"| CSI
 ```
 
@@ -138,8 +139,8 @@ The snapshot process is driven by a single node-level Custom Resource that `sand
 
 #### Sequence
 
-The sequence below applies to every pausable runtime. vLLM offloading adds the engine
-steps shown in its own section, before the freeze.
+The sequence below applies to every pausable runtime. For vLLM, the engine steps shown in
+its own section run before the freeze.
 
 ```mermaid
 sequenceDiagram
@@ -169,73 +170,25 @@ sequenceDiagram
 
 #### How the snapshot is taken
 
-Both methods run inside one SnapshotJob on the runtime's GPU node, after the pod has
-left the Service.
+The snapshot is taken by the sandbox-snapshot-agent on the runtime's GPU node, inside
+one SnapshotJob, after airuntime-operator has removed the pod from the Service.
 
-##### CUDA suspension (every GPU workload)
+How the snapshot is taken depends on the workload. For vLLM, the model weights and KV
+cache are first moved out of GPU memory, then the remaining state is captured. For
+PyTorch, TensorFlow, Triton, Jupyter and Ubuntu-based workloads, the whole GPU memory is
+captured as it is.
 
-CUDA suspension captures the whole workload as it is, including everything in GPU
-memory, without any change to the template.
+##### vLLM workloads: offload, then suspend and checkpoint
 
-The order is: **pre-check → freeze → CUDA suspension → runsc checkpoint → upload →
-report**.
+The GPU memory of a vLLM runtime is almost entirely model weights and KV cache. They
+are moved out of GPU memory before the snapshot:
 
-1. **Pre-check.** The agent confirms that the pod's memory limit can hold the guest's
-   memory plus the GPU memory in use, because the GPU memory is copied into the pod's
-   memory. It also confirms that the node has enough scratch disk for the checkpoint.
-   If either check fails, the job fails before the workload is touched.
-2. **Freeze.** The agent freezes the container (`ctr task pause` on the pod sandbox).
-   From this point nothing in the container runs or writes to the volume.
-3. **Suspend CUDA first.** The GPU state is detached before anything is checkpointed.
-   For every process in the container that holds a GPU context, the agent runs NVIDIA
-   `cuda-checkpoint`, which performs two actions in order:
-   1. **Lock.** The process's running GPU work is allowed to finish, and no new GPU work
-      can start.
-   2. **Checkpoint.** All of the process's GPU memory is copied into the process's own
-      host memory, and its GPU context and its handles to the GPU card are released.
+- **Weights** go to the node-local model cache, with a copy in object storage (S3).
+- **KV cache** goes to Redis.
 
-   When this step completes, the GPU card holds nothing for the workload. Everything
-   that was in GPU memory is now ordinary host memory inside the container, and the
-   container no longer depends on the physical GPU. This is what allows the runtime to
-   be restored later onto any GPU of the same model and driver.
-4. **Then take the runsc checkpoint.** Only after every CUDA process is suspended does
-   the agent run `runsc checkpoint --leave-running`. Because the GPU state is already
-   in host memory, runsc captures the container like any CPU workload: its CPU state
-   and all of its memory, including the copied GPU memory, are written to a local
-   checkpoint directory. Because of `--leave-running`, the frozen container is still
-   present afterwards, so a failed pause can be rolled back on the same GPU.
-
-   The agent passes `--cuda-checkpoint-path` to `runsc checkpoint`, so runsc runs
-   step 3 itself immediately before writing the checkpoint, within the same call. The
-   order is always CUDA suspension first, then the runsc checkpoint.
-5. **Upload.** The checkpoint is compressed with zstd, streamed to the
-   `airuntime-snapshots` bucket as a multipart upload with a sha256, and kept as a local
-   copy on the node.
-
-   With this method the checkpoint carries the whole GPU memory, so it is large, and the
-   upload is the slowest part of the pause. Two changes are needed:
-   - **Agent:** send many parts in parallel, grow the part size with the checkpoint,
-     and use stronger compression.
-   - **Network:** give GPU nodes a faster, dedicated path to object storage. Today they
-     share a 1 Gbps link with other traffic.
-6. **Report.** The agent records the GPU model, driver version and `runsc` version,
-   together with the checkpoint's location, size and sha256, and marks the job `Ready`.
-   The container stays frozen until airuntime-operator deletes the pod.
-
-##### vLLM offloading (vLLM workloads)
-
-The GPU memory of a vLLM runtime is almost entirely model weights and KV cache. vLLM
-offloading moves both out of GPU memory before the snapshot:
-
-- **The weights go to the node-local model cache,** with a copy in object storage
-  (S3).
-- **The KV cache goes to Redis.**
-
-CUDA suspension then captures only the small state that remains, so the snapshot is
-small. Because the weights are not in the snapshot, a resume on another node needs them
-downloaded from S3 into that node's cache first (see Resume flow, step 4). This applies
-only to vLLM templates that use offloading. Every other template uses CUDA suspension
-alone, with the weights inside the snapshot.
+The snapshot then holds only the small state that remains. Because the weights are not
+in the snapshot, a resume on another node first downloads them from S3 into that node's
+cache (see Resume flow, step 4).
 
 ```mermaid
 sequenceDiagram
@@ -245,36 +198,114 @@ sequenceDiagram
     participant S3 as Object storage (S3)
     participant R as Redis
 
-    Note over A: after the pre-check
-    A->>V: /pause (drain in-flight requests)
-    A->>C: confirm weights present (by digest)
-    A->>S3: upload weights once if S3 has no copy
-    V->>R: offload KV cache
-    A->>V: /sleep?level=2 (free weights and KV cache from GPU)
-    Note over A: then freeze, CUDA suspension, checkpoint and upload
+    A->>A: 1. pre-check
+    A->>V: 2. /pause (drain in-flight requests)
+    A->>C: 3. confirm weights present (by digest)
+    A->>S3: 3. upload weights once if S3 has no copy
+    V->>R: 4. offload KV cache
+    A->>V: 5. /sleep?level=2 (free weights and KV cache from GPU)
+    A->>A: 6. freeze container
+    A->>A: 7. CUDA suspension (cuda-checkpoint)
+    A->>A: 8. runsc checkpoint
+    A->>S3: 9. upload checkpoint
+    A->>A: 10. report, job Ready
 ```
 
-1. **Pause the engine.** The agent calls `/pause`. vLLM stops accepting new requests,
-   completes the requests in flight within the drain timeout (default 60 seconds), and
-   stops scheduling.
-2. **Offload the weights to the node-local cache.** The engine loaded its weights from
+1. **Pre-check.** The agent confirms three things before touching the workload:
+   - the engine's control API answers;
+   - the pod's memory limit can hold the guest's memory plus the GPU memory left after
+     sleep;
+   - the node has enough scratch disk for the checkpoint.
+
+   If any check fails, the job fails and the runtime keeps serving.
+2. **Pause the engine.** The agent calls `/pause`. vLLM stops accepting new requests,
+   completes the requests already in flight within the drain timeout (default
+   60 seconds), and stops scheduling. From here the engine does no new work, so its
+   state can be moved safely.
+3. **Offload the weights to the node-local cache.** The engine loaded its weights from
    the node-local model cache, a host directory on the GPU node that the pod mounts. The
-   agent confirms that the cache holds them, identified by their sha256 digest. It then
-   makes sure object storage also holds a copy, so another node can be pre-warmed on
-   resume. Weights already in S3, as every catalog model is in the aimodels-service
-   regional cache, are not uploaded again. Otherwise the agent uploads them once, keyed
-   by digest.
-3. **Offload the KV cache to Redis.** The engine's KV cache is written to the region's
-   Redis under a key scoped to the runtime and the checkpoint, so it can be restored on
+   agent confirms that the cache holds those weights, identified by their sha256 digest.
+   It then makes sure S3 also holds a copy, so a different node can be pre-warmed on
+   resume:
+   - weights already in S3, which every catalog model is through the aimodels-service
+     regional cache, are not uploaded again;
+   - otherwise the agent uploads them once, keyed by digest.
+4. **Offload the KV cache to Redis.** The engine's KV cache is written to the region's
+   Redis under a key scoped to this runtime and this checkpoint, so it can be restored on
    any node.
-4. **Sleep the engine.** The agent calls `/sleep?level=2`. vLLM discards the weights and
-   the KV cache from GPU memory. The engine process stays alive with only a small amount
-   of GPU memory in use.
-5. **CUDA suspension.** Steps 2 to 6 of CUDA suspension then run unchanged. Because the
-   GPU memory is now small, the checkpoint, the memory headroom it needs and the upload
-   are all small.
-6. **Record.** The agent records the weights digest, their S3 location and the Redis
-   key. airuntime-service stores them in the BuildDescriptor, where resume reads them.
+5. **Sleep the engine.** The agent calls `/sleep?level=2`. vLLM discards the weights and
+   the KV cache from GPU memory. The engine process stays alive and holds only a small
+   amount of GPU memory.
+6. **Freeze.** The agent freezes the container (`ctr task pause` on the pod sandbox).
+   From this point nothing in the container runs or writes to the volume.
+7. **CUDA suspension.** For every process in the container that holds a GPU context,
+   NVIDIA `cuda-checkpoint` first **locks** the process, so its running GPU work finishes
+   and no new GPU work can start. It then **checkpoints** the process: the small
+   remaining GPU memory is copied into the process's host memory, and its GPU context
+   and its handles to the GPU card are released. The container then no longer depends on
+   the physical GPU.
+8. **runsc checkpoint.** Only after every CUDA process is suspended does the agent run
+   `runsc checkpoint --leave-running`. runsc writes the container's CPU state and memory,
+   including the copied GPU memory, to a local checkpoint directory. Because the weights
+   and KV cache were moved out first, this checkpoint is small. Because of
+   `--leave-running`, the frozen container is still present, so a failed pause can be
+   rolled back on the same GPU.
+9. **Upload.** The checkpoint is compressed with zstd, streamed to the
+   `airuntime-snapshots` bucket as a multipart upload with a sha256, and kept as a local
+   copy on the node. The checkpoint is small, so this step is short.
+10. **Report.** The agent records:
+    - the GPU model, driver version and `runsc` version;
+    - the checkpoint's location, size and sha256;
+    - the weights digest and their S3 location;
+    - the Redis key of the KV cache.
+
+    It then marks the job `Ready`. airuntime-service stores these details in the
+    checkpoint record, where resume reads them. The container stays frozen until
+    airuntime-operator deletes the pod.
+
+##### PyTorch, TensorFlow, Triton, Jupyter and Ubuntu-based workloads: suspend and checkpoint
+
+For these workloads, nothing is moved out of GPU memory first. The whole GPU memory,
+including model weights and any training state, is captured in the snapshot.
+
+1. **Pre-check.** The agent confirms that the pod's memory limit can hold the guest's
+   memory plus all of the GPU memory in use, because the whole GPU memory is copied into
+   the pod's memory in step 3. It also confirms that the node has enough scratch disk
+   for the checkpoint. If either check fails, the job fails and the runtime keeps
+   running.
+2. **Freeze.** The agent freezes the container (`ctr task pause` on the pod sandbox).
+   From this point nothing in the container runs or writes to the volume, so a training
+   job or server stops exactly where it is.
+3. **CUDA suspension.** For every process in the container that holds a GPU context,
+   including every worker of a multi-process server such as Triton, NVIDIA
+   `cuda-checkpoint` first **locks** the process, so its running GPU work finishes and
+   no new GPU work can start. It then **checkpoints** the process: all of its GPU memory
+   is copied into the process's host memory, and its GPU context and its handles to the
+   GPU card are released. The GPU card then holds nothing for the workload, which is
+   what allows the runtime to be restored later onto any GPU of the same model and
+   driver.
+4. **runsc checkpoint.** Only after every CUDA process is suspended does the agent run
+   `runsc checkpoint --leave-running`. runsc writes the container's CPU state and all of
+   its memory, including the full copy of the GPU memory, to a local checkpoint
+   directory. Because of `--leave-running`, the frozen container is still present, so a
+   failed pause can be rolled back on the same GPU.
+5. **Upload.** The checkpoint is compressed with zstd, streamed to the
+   `airuntime-snapshots` bucket as a multipart upload with a sha256, and kept as a local
+   copy on the node.
+
+   This checkpoint carries the whole GPU memory, so it is large, and the upload is the
+   slowest part of the pause. Two changes are needed:
+   - **Agent:** send many parts in parallel, grow the part size with the checkpoint, and
+     use stronger compression.
+   - **Network:** give GPU nodes a faster, dedicated path to object storage. They
+     currently share a 1 Gbps link with other traffic.
+6. **Report.** The agent records the GPU model, driver version and `runsc` version,
+   together with the checkpoint's location, size and sha256, and marks the job `Ready`.
+   The container stays frozen until airuntime-operator deletes the pod.
+
+In both cases the agent passes `--cuda-checkpoint-path` to `runsc checkpoint`, so runsc
+runs the CUDA suspension itself immediately before it writes the checkpoint, within the
+same call. The order is always CUDA suspension first, then the runsc checkpoint.
 
 #### Volume consistency
 
@@ -284,7 +315,7 @@ with `--leave-running`, so an unfrozen container would keep writing after its me
 saved.
 
 This design closes that gap at both ends. The container is frozen before the checkpoint
-(CUDA suspension, step 2) and stays frozen until airuntime-operator deletes the pod. At deletion the sandbox is
+(the freeze step) and stays frozen until airuntime-operator deletes the pod. At deletion the sandbox is
 killed rather than thawed, and the pod is deleted only after the upload succeeds.
 
 Only volumes attached to this runtime alone are eligible, and the volume cannot be
