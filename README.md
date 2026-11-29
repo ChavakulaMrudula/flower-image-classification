@@ -106,8 +106,29 @@ flowchart LR
 ```
 
 1. The customer calls `POST .../pause` on `airuntime-service`.
-2. `airuntime-service` validates the request and sets `spec.paused = true` on the
-   AIRuntime CR in the API server.
+2. `airuntime-service` handles the request in the control plane, in this order:
+   1. **Authenticate.** The middleware validates the caller's JWT (or API key) and puts
+      the user in the request context.
+   2. **Authorize.** OPA checks that the user may manage AIRuntimes in this organization
+      and project.
+   3. **Load the runtime.** It reads the runtime from its database by `airuntime_id`,
+      scoped to the `org_id` and `project_id` in the path. A runtime that does not exist
+      in that project returns `404 not_found`.
+   4. **Check the status.** The runtime must be `Running`. Any other status, including a
+      pause already in progress, returns `400 invalid_status`.
+   5. **Check eligibility.** The runtime must run under the gVisor runtime class with
+      GPU support and be on a supported plan. Otherwise it returns
+      `400 pause_not_supported`.
+   6. **Record the pause.** In one database transaction it creates a pending snapshot
+      record for the runtime and moves the runtime's status from `Running` to `Pausing`.
+      An audit entry for the pause request is written through the audit outbox in the
+      same transaction.
+   7. **Set `spec.paused = true`.** It finds the data-plane cluster of the runtime's
+      region and patches the AIRuntime CR there with `spec.paused = true`. If the patch
+      fails, it moves the status back to `Running`, deletes the pending snapshot record,
+      and returns `500 internal_server_error`.
+   8. **Reply.** It returns `202 Accepted` with the runtime in status `Pausing`. The
+      rest of the pause runs in the data plane.
 3. `airuntime-operator` watches AIRuntime CRs and sees `spec.paused`.
 4. It creates a SnapshotJob CR in the API server for the runtime's pod and node.
 5. `sandbox-sr-operator` on that GPU node watches SnapshotJobs and picks up the job. It
@@ -158,8 +179,28 @@ flowchart LR
 ```
 
 1. The customer calls `POST .../resume` on `airuntime-service`.
-2. `airuntime-service` checks the snapshot is compatible, reserves a matching GPU, and
-   sets `spec.restore` (target node and snapshot) on the AIRuntime CR in the API server.
+2. `airuntime-service` handles the request in the control plane, in this order:
+   1. **Authenticate and authorize.** As for pause: JWT (or API key) validation, then
+      an OPA check on the organization and project.
+   2. **Load the runtime.** It reads the runtime from its database, scoped to the
+      organization and project, or returns `404 not_found`.
+   3. **Check the status.** The runtime must be `Paused`, or it returns
+      `400 invalid_status`.
+   4. **Load the snapshot record.** It reads the runtime's snapshot: object storage
+      URI, size, sha256 and `build_descriptor`.
+   5. **Check compatibility.** It compares the `build_descriptor` (GPU model, GPU count,
+      driver version and `runsc` version) with the GPU nodes in the region. If no node
+      matches, it returns `400 snapshot_incompatible`.
+   6. **Reserve a GPU.** It asks `inventory-service` for a free matching GPU,
+      preferring the node the runtime was paused on. If none is free, it returns
+      `400 insufficient_resources` and the runtime stays `Paused`.
+   7. **Record the resume.** It moves the status from `Paused` to `Resuming` and writes
+      an audit entry through the audit outbox, in one transaction.
+   8. **Set `spec.restore`.** It patches the AIRuntime CR in the region's data-plane
+      cluster with `spec.restore`: the target node, GPU cards and reservation, and the
+      snapshot ID, URI and sha256. If the patch fails, it releases the reservation,
+      moves the status back to `Paused`, and returns `500 internal_server_error`.
+   9. **Reply.** It returns `202 Accepted` with the runtime in status `Resuming`.
 3. `airuntime-operator` sees `spec.restore`.
 4. It creates the restore pod in the API server, pinned to the target node, with the GPU
    claim and the checkpoint volume.
