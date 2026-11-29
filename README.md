@@ -232,7 +232,7 @@ When a user triggers Resume (`POST .../airuntimes/{id}/resume`), all workloads f
 8. **vLLM Wake & Resume (vLLM only):**
    - Calls `POST /wake_up` to re-allocate the KV cache in GPU memory.
    - Calls `POST /resume` to re-enable request handling.
-9. - `airuntime-service` updates status to `Running`, emits `RESUME` to billing, deletes the snapshot archive from S3, and deletes the snapshot record from the database.
+9. `airuntime-service` updates status to `Running`, emits `RESUME` to billing, deletes the snapshot archive from S3, and deletes the snapshot record from the database.
 
 #### Resume Sequence Diagram
 
