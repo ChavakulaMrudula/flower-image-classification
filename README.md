@@ -110,16 +110,7 @@ For a runtime to support pause and resume, it must meet the following core requi
 
 ### Implementation Plan: Standard Snapshot Flow
 
-> [!NOTE]
-> **Component Identity:** The terms **`sandbox-sr-operator`** and **`sandbox-snapshot-agent`** refer to the **same component**: the node-level DaemonSet agent running on every GPU worker node. It directly accesses node-local `runsc`, `/dev/nvidia*` device handles, and host scratch disks to execute all pause and restore operations on worker node containers.
-
 #### Control Plane & Node Orchestration
-
-The pause workflow coordinates asynchronously across the **Kubernetes API Server**:
-1. **API Trigger & Spec Patch:** Customer calls `POST .../pause`. `airuntime-service` validates the request, creates a pending snapshot record in the database, and patches `spec.paused = true` on the `AIRuntime` Custom Resource (CR) in the **Kubernetes API Server**.
-2. **Operator Reconciliation:** `airuntime-operator` watches the `AIRuntime` CR from the API server. Seeing `spec.paused = true`, it sets the serving condition to `false` (removing the pod from Service endpoints so ingress stops).
-3. **SnapshotJob Creation:** `airuntime-operator` extracts the running pod's details (node name, pod name, container ID, and limits), builds a `SnapshotJob` CR, and submits it to the **Kubernetes API Server**.
-4. **Node Agent Execution:** `sandbox-sr-operator` (`sandbox-snapshot-agent`) watches the API server for `SnapshotJob` CRs pinned to its worker node (`spec.nodeName`), claims the job, and executes all container operations directly on the worker node.
 
 #### Standard Pause Flow (Executed on Worker Node Container)
 
@@ -238,10 +229,7 @@ When a user triggers Resume (`POST .../airuntimes/{id}/resume`), all workloads f
 7. **vLLM Wake & Resume (vLLM only):**
    - Calls `POST /wake_up` to re-allocate the KV cache in GPU memory.
    - Calls `POST /resume` to re-enable request handling.
-8. **Health Check, Return to Service & Cleanup:**
-   - The container's readiness probe returns HTTP 200 OK.
-   - `airuntime-operator` marks the pod Ready and re-attaches it to the Service endpoints.
-   - `airuntime-service` updates status to `Running`, emits `RESUME` to billing, deletes the snapshot archive from S3, and deletes the snapshot record from the database.
+8. `airuntime-service` updates status to `Running`, emits `RESUME` to billing, deletes the snapshot archive from S3, and deletes the snapshot record from the database.
 
 #### Resume Sequence Diagram
 
