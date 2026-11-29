@@ -110,9 +110,18 @@ For a runtime to support pause and resume, it must meet the following core requi
 
 ### Implementation Plan: Standard Snapshot Flow
 
-The node agent (`sandbox-sr-operator`) pauses and resumes GPU containers using `runsc` and `cuda-checkpoint`.
+> [!NOTE]
+> **Component Identity:** The terms **`sandbox-sr-operator`** and **`sandbox-snapshot-agent`** refer to the **same component**: the node-level DaemonSet agent running on every GPU worker node. It directly accesses node-local `runsc`, `/dev/nvidia*` device handles, and host scratch disks to execute all pause and restore operations on worker node containers.
 
-#### Standard Pause Flow (Executed by `sandbox-sr-operator`)
+#### Control Plane & Node Orchestration
+
+The pause workflow coordinates asynchronously across the **Kubernetes API Server**:
+1. **API Trigger & Spec Patch:** Customer calls `POST .../pause`. `airuntime-service` validates the request, creates a pending snapshot record in the database, and patches `spec.paused = true` on the `AIRuntime` Custom Resource (CR) in the **Kubernetes API Server**.
+2. **Operator Reconciliation:** `airuntime-operator` watches the `AIRuntime` CR from the API server. Seeing `spec.paused = true`, it sets the serving condition to `false` (removing the pod from Service endpoints so ingress stops).
+3. **SnapshotJob Creation:** `airuntime-operator` extracts the running pod's details (node name, pod name, container ID, and limits), builds a `SnapshotJob` CR, and submits it to the **Kubernetes API Server**.
+4. **Node Agent Execution:** `sandbox-sr-operator` (`sandbox-snapshot-agent`) watches the API server for `SnapshotJob` CRs pinned to its worker node (`spec.nodeName`), claims the job, and executes all container operations directly on the worker node.
+
+#### Standard Pause Flow (Executed on Worker Node Container)
 
 1. **Pre-checks & Threshold Check:**
    `sandbox-sr-operator` verifies node scratch disk space and queries current GPU VRAM utilization for the container.
@@ -129,9 +138,10 @@ The node agent (`sandbox-sr-operator`) pauses and resumes GPU containers using `
 4. **runsc Checkpoint:**
    Executes `runsc checkpoint` to dump the container CPU state and memory (including the copied GPU context in host RAM) to nodes local disk.
 5. **Stream to S3:**
-   Compresses snapshot files with `zstd` and streams directly to S3 bucket `airuntime-snapshots`. Marks `SnapshotJob` as `Ready`.
-6. **Save BuildDescriptor to Snapshot Table:**
-   Once upload finishes, `airuntime-service` writes a record into the `airuntime_snapshots` table, storing the S3 URI, size, sha256, and the `build_descriptor` JSON (pod specifications + node GPU hardware facts).
+   Compresses snapshot files with `zstd` and streams directly to S3 bucket `airuntime-snapshots`. Updates `SnapshotJob` as `Ready` in the Kubernetes API Server.
+6. **Save BuildDescriptor to Snapshot Table & Teardown:**
+   - `airuntime-operator` sees `SnapshotJob` `Ready`, deletes the pod and GPU claim, and updates `AIRuntime` phase to `Paused` in the API server.
+   - `airuntime-service` sees `Paused` status, saves the S3 URI, size, sha256, and `build_descriptor` JSON into `airuntime_snapshots` table, and emits `PAUSE` to billing and audit.
 
 #### Pause Sequence Diagram
 
@@ -140,30 +150,38 @@ sequenceDiagram
     autonumber
     actor U as Customer (console)
     participant S as airuntime-service
+    participant K as Kubernetes API Server
     participant O as airuntime-operator
-    participant A as sandbox-snapshot-agent<br/>(GPU node)
+    participant A as sandbox-sr-operator<br/>(sandbox-snapshot-agent on GPU node)
     participant B as Object storage<br/>(airuntime-snapshots)
 
     U->>S: POST .../airuntimes/{id}/pause
-    S->>S: validate, Running → Pausing
-    S->>O: spec.paused = true
+    S->>S: validate, Running → Pausing, create snapshot record
+    S->>K: patch AIRuntime (spec.paused = true)
     S-->>U: 202 Pausing
+    O->>K: watch AIRuntime (spec.paused = true)
     O->>O: serving condition false (pod leaves Service)
-    O->>A: create SnapshotJob
+    O->>K: create SnapshotJob CR
+    A->>K: watch SnapshotJob CR (pinned to node)
+    Note over A: Executes pause operations on worker node container
     A->>A: pre-check memory, GPU VRAM, scratch disk
     alt GPU VRAM ≤ Threshold (Standard Flow)
         A->>A: freeze container
         A->>A: runsc checkpoint (cuda-checkpoint)
         A->>B: compressed multipart upload + sha256
-        A->>O: SnapshotJob Ready (location, size, sha256, GPU facts)
+        A->>K: update SnapshotJob Ready (location, size, sha256, GPU facts)
+        O->>K: watch SnapshotJob Ready
         O->>O: delete pod and GPU claim, phase Paused
-        O->>S: status sync sees Paused
+        O->>K: update AIRuntime phase Paused
+        S->>K: watch / status sync sees Paused
         S->>S: save build_descriptor to snapshot table
         S->>S: PAUSE to billing, audit
     else GPU VRAM > Threshold (Acknowledge Cannot Pause)
-        A->>O: SnapshotJob Failed (gpu_memory_exceeds_threshold)
+        A->>K: update SnapshotJob Failed (gpu_memory_exceeds_threshold)
+        O->>K: watch SnapshotJob Failed
         O->>O: restore serving condition, unpause pod
-        O->>S: status sync sees Running + PauseFailed
+        O->>K: update AIRuntime phase Running + PauseFailed
+        S->>K: watch / status sync sees Running + PauseFailed
         S->>S: delete snapshot record
         S-->>U: Alert: Active VRAM exceeds threshold - cannot pause, stop to release compute
     end
@@ -232,24 +250,29 @@ sequenceDiagram
     autonumber
     actor U as Customer (console)
     participant S as airuntime-service
+    participant K as Kubernetes API Server
     participant O as airuntime-operator
-    participant A as sandbox-snapshot-agent<br/>(GPU node)
+    participant A as sandbox-sr-operator<br/>(sandbox-snapshot-agent on GPU node)
     participant B as Object storage<br/>(airuntime-snapshots)
 
     U->>S: POST .../airuntimes/{id}/resume
     S->>S: validate, Paused → Resuming, check build_descriptor
     S->>S: reserve GPU, build restore spec (CSI gate + gVisor annotation)
-    S->>O: spec.restore = true
+    S->>K: patch AIRuntime (spec.restore = true, rebuilt pod spec)
     S-->>U: 202 Resuming
-    O->>A: schedule pod with CSI volume
-    A->>B: download snapshot from S3 and mount
+    O->>K: watch AIRuntime (spec.restore = true)
+    O->>K: schedule restore pod with CSI volume
+    Note over A: Checkpoint CSI driver downloads snapshot before container creation
+    A->>B: download snapshot from S3 onto host path
+    Note over A: Executes restore operations on worker node container
     A->>A: runsc restore (cuda-checkpoint)
     opt vLLM Workload
         A->>A: POST /wake_up and POST /resume
     end
     A->>A: health check passes (200 OK)
     O->>O: pod ready, restore serving endpoints
-    O->>S: status sync sees Running
+    O->>K: update AIRuntime phase Running
+    S->>K: watch / status sync sees Running
     S->>S: RESUME to billing, audit
     S->>B: delete snapshot from S3
     S->>S: delete snapshot record
