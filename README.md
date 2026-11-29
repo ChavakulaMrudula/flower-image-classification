@@ -417,7 +417,6 @@ When a user triggers Resume (`POST .../airuntimes/{id}/resume`), the runtime is 
 3. **Spec Patch via Kubernetes API Server (`airuntime-service`):**
    `airuntime-service` patches the runtime's `AIRuntime` CR, which is stored in the **Kubernetes API Server** of the region's data-plane cluster. These are fields in the CR's `spec`, not labels. The patch sets:
    - `spec.paused = false`;
-   - `spec.placement`: where the runtime is restored, the target node, GPU cards and reservation ID. This field already exists in the CR and is filled the same way as for a normal start;
    - `spec.restore` (new field): which snapshot to restore, its snapshot ID, object storage URI and sha256 checksum.
 
    ```yaml
@@ -428,10 +427,6 @@ When a user triggers Resume (`POST .../airuntimes/{id}/resume`), the runtime is 
      namespace: <org-project-namespace>
    spec:
      paused: false
-     placement:
-       node: <target-gpu-node>
-       cards: ["<gpu-card>"]
-       reservationId: <reservation-id>
      restore:
        snapshotId: <snapshot_id>
        storageUri: s3://airuntime-snapshots/<namespace>/<runtime_id>/<snapshot_id>.tar.zst
@@ -440,7 +435,7 @@ When a user triggers Resume (`POST .../airuntimes/{id}/resume`), the runtime is 
 
    The updated CR is saved in the Kubernetes API Server, where `airuntime-operator` watches it. `airuntime-service` then returns `202 Resuming` to the customer.
 4. **Pod Creation & Resource/Gate Attachment (`airuntime-operator`):**
-   `airuntime-operator` watches the `AIRuntime` CR from the API server. Upon seeing `spec.restore` set, it builds the restore pod on the node in `spec.placement`, attaches the GPU resource claim for the reserved cards, adds the gVisor restore annotation (`dev.gvisor.internal.restore.host-image-path`), and injects the Checkpoint CSI gate volume (`ckpt-gate`):
+   `airuntime-operator` watches the `AIRuntime` CR from the API server. Upon seeing `spec.restore` set, it builds the restore pod, attaches the GPU resource claim, adds the gVisor restore annotation (`dev.gvisor.internal.restore.host-image-path`), and injects the Checkpoint CSI gate volume (`ckpt-gate`):
    ```yaml
    metadata:
      annotations:
@@ -523,7 +518,7 @@ flowchart LR
 
     S3[("S3 Object Storage<br/>airuntime-snapshots bucket")]
 
-    AS -->|"4. patch spec.paused = false,<br/>spec.placement (node, GPU),<br/>spec.restore (snapshot ID, URI, sha256)"| CR
+    AS -->|"4. patch spec.paused = false,<br/>spec.restore (snapshot ID, URI, sha256)"| CR
     CR -->|"5. watch"| AO
     AO -->|"6. restore pod: GPU claim,<br/>restore annotation, CSI gate"| RC
     RC -->|"7. schedule onto target node"| CSI
