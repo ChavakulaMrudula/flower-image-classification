@@ -63,154 +63,74 @@ The architecture is structured around three core components:
 - **Checkpoint CSI driver:** Downloads the checkpoint from S3 object storage
   and mounts it to the restored pod on the assigned node before the container starts.
 
-The control plane never talks to the GPU node directly. Every step passes through the
-Kubernetes API server of the regional data-plane cluster: a component writes a resource
-there, and the next component watches for that change and acts on it.
-
-**Pause**
+The control plane never talks to the GPU node directly. `airuntime-service` validates
+the request and records it, then writes the desired state to the AIRuntime CR in the
+Kubernetes API server of the region's data-plane cluster. From there, each component
+watches for a change, acts on it, and writes its result back to the API server.
 
 ```mermaid
-flowchart LR
-    U["Customer"] -->|"1. POST /pause"| AS
+flowchart TB
+    U["Customer"] -->|"POST /pause or POST /resume"| A1
 
-    subgraph CP["Control Plane"]
-        AS["airuntime-service"]
+    subgraph CP["Control Plane: airuntime-service"]
+        direction TB
+        A1["Authenticate (JWT / API key)<br/>and authorize (OPA)"]
+        A2["Load the runtime from the database<br/>(scoped to org and project)"]
+        A1 --> A2
+        A2 --> Q{"Pause or resume?"}
+
+        Q -->|"pause"| P1["Check status is Running<br/>and the runtime is eligible"]
+        P1 --> P2["One transaction: create snapshot record,<br/>status Running → Pausing, audit entry"]
+        P2 --> P3["Patch AIRuntime CR:<br/>spec.paused = true"]
+
+        Q -->|"resume"| R1["Check status is Paused,<br/>load snapshot record"]
+        R1 --> R2["Check build_descriptor matches<br/>a GPU node in the region"]
+        R2 --> R3["Reserve a matching GPU<br/>(inventory-service)"]
+        R3 --> R4["Status Paused → Resuming,<br/>audit entry"]
+        R4 --> R5["Patch AIRuntime CR:<br/>spec.restore (node, GPU, snapshot)"]
+
+        P3 --> RET["Return 202<br/>(Pausing / Resuming)"]
+        R5 --> RET
+
+        SYNC["Status sync:<br/>Paused → save snapshot, stop billing<br/>Running → resume billing, delete snapshot"]
     end
 
-    subgraph DP["Data Plane (regional Kubernetes cluster)"]
-        subgraph API["Kubernetes API server"]
+    subgraph DP["Data Plane: regional Kubernetes cluster"]
+        direction TB
+        CR["Kubernetes API server<br/>AIRuntime CR"]
+        AO["airuntime-operator<br/>(watches AIRuntime CR)"]
+
+        subgraph PAUSE["Pause path: source GPU node"]
             direction TB
-            CR["AIRuntime CR"]
-            SJ["SnapshotJob CR"]
+            SJ["SnapshotJob CR<br/>(in the API server)"]
+            AG["sandbox-sr-operator:<br/>GPU memory check (at most 5 GB),<br/>CUDA suspend, container checkpoint"]
+            SJ --> AG
         end
-        AO["airuntime-operator"]
-        subgraph Node["GPU node"]
+
+        subgraph RESUME["Resume path: target GPU node"]
             direction TB
-            AG["sandbox-sr-operator<br/>a. GPU memory check<br/>b. CUDA suspend<br/>c. container checkpoint"]
-            POD["Runtime pod"]
-            AG --- POD
+            RP["Restore pod with checkpoint volume<br/>(in the API server, pinned to node)"]
+            CSI["Checkpoint CSI driver:<br/>download, verify sha256, mount"]
+            RS["runsc restore, CUDA resume,<br/>pod Ready"]
+            RP --> CSI --> RS
         end
+
+        CR --> AO
+        AO -->|"spec.paused: create SnapshotJob"| SJ
+        AG -->|"SnapshotJob Ready"| AO
+        AO -->|"spec.restore: create restore pod"| RP
+        RS -->|"pod Ready"| AO
+        AO -->|"pause done: delete pod, release GPU, phase Paused<br/>resume done: back in Service, phase Running"| CR
     end
 
     S3[("Object storage<br/>airuntime-snapshots")]
 
-    AS -->|"2. set spec.paused = true"| CR
-    CR -->|"3. sees spec.paused"| AO
-    AO -->|"4. create SnapshotJob"| SJ
-    SJ -->|"5. sees job for its node"| AG
-    AG -->|"6. upload checkpoint"| S3
-    AG -->|"7. set status Ready"| SJ
-    SJ -->|"8. sees Ready"| AO
-    AO -->|"9. delete pod, release GPU,<br/>set phase Paused"| CR
-    CR -->|"10. sees Paused"| AS
+    P3 --> CR
+    R5 --> CR
+    AG -->|"upload checkpoint"| S3
+    S3 -->|"download checkpoint"| CSI
+    CR -->|"phase Paused / Running"| SYNC
 ```
-
-1. The customer calls `POST .../pause` on `airuntime-service`.
-2. `airuntime-service` handles the request in the control plane, in this order:
-   1. **Authenticate.** The middleware validates the caller's JWT (or API key) and puts
-      the user in the request context.
-   2. **Authorize.** OPA checks that the user may manage AIRuntimes in this organization
-      and project.
-   3. **Load the runtime.** It reads the runtime from its database by `airuntime_id`,
-      scoped to the `org_id` and `project_id` in the path. A runtime that does not exist
-      in that project returns `404 not_found`.
-   4. **Check the status.** The runtime must be `Running`. Any other status, including a
-      pause already in progress, returns `400 invalid_status`.
-   5. **Check eligibility.** The runtime must run under the gVisor runtime class with
-      GPU support and be on a supported plan. Otherwise it returns
-      `400 pause_not_supported`.
-   6. **Record the pause.** In one database transaction it creates a pending snapshot
-      record for the runtime and moves the runtime's status from `Running` to `Pausing`.
-      An audit entry for the pause request is written through the audit outbox in the
-      same transaction.
-   7. **Set `spec.paused = true`.** It finds the data-plane cluster of the runtime's
-      region and patches the AIRuntime CR there with `spec.paused = true`. If the patch
-      fails, it moves the status back to `Running`, deletes the pending snapshot record,
-      and returns `500 internal_server_error`.
-   8. **Reply.** It returns `202 Accepted` with the runtime in status `Pausing`. The
-      rest of the pause runs in the data plane.
-3. `airuntime-operator` watches AIRuntime CRs and sees `spec.paused`.
-4. It creates a SnapshotJob CR in the API server for the runtime's pod and node.
-5. `sandbox-sr-operator` on that GPU node watches SnapshotJobs and picks up the job. It
-   checks GPU memory, suspends CUDA, and takes the container checkpoint.
-6. It uploads the checkpoint to object storage.
-7. It sets the SnapshotJob status to `Ready`, with the checkpoint location, size, sha256
-   and GPU details.
-8. `airuntime-operator` sees the job is `Ready`.
-9. It deletes the pod, releases the GPU and sets the AIRuntime phase to `Paused`.
-10. `airuntime-service` sees `Paused`, saves the snapshot record and stops compute
-    billing.
-
-**Resume**
-
-```mermaid
-flowchart LR
-    U["Customer"] -->|"1. POST /resume"| AS
-
-    subgraph CP["Control Plane"]
-        AS["airuntime-service"]
-    end
-
-    subgraph DP["Data Plane (regional Kubernetes cluster)"]
-        subgraph API["Kubernetes API server"]
-            direction TB
-            CR["AIRuntime CR"]
-            RP["Restore pod"]
-        end
-        AO["airuntime-operator"]
-        subgraph Node["Target GPU node"]
-            direction TB
-            CSI["Checkpoint CSI driver"]
-            POD["Restored pod<br/>a. runsc restore<br/>b. CUDA resume"]
-            CSI -->|"6. mount checkpoint"| POD
-        end
-    end
-
-    S3[("Object storage<br/>airuntime-snapshots")]
-
-    AS -->|"2. set spec.restore<br/>(node, snapshot)"| CR
-    CR -->|"3. sees spec.restore"| AO
-    AO -->|"4. create restore pod<br/>with checkpoint volume"| RP
-    RP -->|"5. scheduled to node"| CSI
-    S3 -->|"download, verify sha256"| CSI
-    POD -->|"7. pod Ready"| AO
-    AO -->|"8. set phase Running"| CR
-    CR -->|"9. sees Running"| AS
-```
-
-1. The customer calls `POST .../resume` on `airuntime-service`.
-2. `airuntime-service` handles the request in the control plane, in this order:
-   1. **Authenticate and authorize.** As for pause: JWT (or API key) validation, then
-      an OPA check on the organization and project.
-   2. **Load the runtime.** It reads the runtime from its database, scoped to the
-      organization and project, or returns `404 not_found`.
-   3. **Check the status.** The runtime must be `Paused`, or it returns
-      `400 invalid_status`.
-   4. **Load the snapshot record.** It reads the runtime's snapshot: object storage
-      URI, size, sha256 and `build_descriptor`.
-   5. **Check compatibility.** It compares the `build_descriptor` (GPU model, GPU count,
-      driver version and `runsc` version) with the GPU nodes in the region. If no node
-      matches, it returns `400 snapshot_incompatible`.
-   6. **Reserve a GPU.** It asks `inventory-service` for a free matching GPU,
-      preferring the node the runtime was paused on. If none is free, it returns
-      `400 insufficient_resources` and the runtime stays `Paused`.
-   7. **Record the resume.** It moves the status from `Paused` to `Resuming` and writes
-      an audit entry through the audit outbox, in one transaction.
-   8. **Set `spec.restore`.** It patches the AIRuntime CR in the region's data-plane
-      cluster with `spec.restore`: the target node, GPU cards and reservation, and the
-      snapshot ID, URI and sha256. If the patch fails, it releases the reservation,
-      moves the status back to `Paused`, and returns `500 internal_server_error`.
-   9. **Reply.** It returns `202 Accepted` with the runtime in status `Resuming`.
-3. `airuntime-operator` sees `spec.restore`.
-4. It creates the restore pod in the API server, pinned to the target node, with the GPU
-   claim and the checkpoint volume.
-5. The pod is scheduled to the target GPU node.
-6. Before the container starts, the Checkpoint CSI driver downloads the checkpoint from
-   object storage, verifies its sha256, and mounts it. `runsc restore` starts the
-   container from it, and CUDA is resumed on the new GPU.
-7. The pod passes its health check and becomes `Ready`.
-8. `airuntime-operator` returns the pod to the Service and sets the phase to `Running`.
-9. `airuntime-service` sees `Running`, resumes compute billing and deletes the snapshot.
 
 ### Eligibility and Pre-requisites
 
