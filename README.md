@@ -678,17 +678,15 @@ CREATE INDEX idx_airuntime_snapshots_airuntime_id ON airuntime_snapshots(airunti
 - **Status:** a record is created `pending` when the pause is accepted. It becomes `ready` when the snapshot is uploaded, with `storage_uri`, `size_bytes`, `sha256` and `build_descriptor` filled in, or `failed` when the pause fails, with only `failure_reason` set. These columns are nullable because a failed attempt has no snapshot.
 - **Failure reason:** the reason a pause failed is stored only here, in `failure_reason`. It is not stored on the runtime.
 
-**Example: how one snapshot record is filled, request by request**
+**Example: how one snapshot record is filled**
 
-Each row shows the record after that request or event. `NULL` means the column has no value yet; `—` means the record no longer exists.
-
-| Request / event | What happens to the record | id | airuntime_id | status | failure_reason | storage_uri | size_bytes | sha256 | build_descriptor | created_at | updated_at |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| 1. `POST /pause` accepted | Record inserted | `9f1c2e3d-4b5a-6789-abcd-ef0123456789` | `a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d` | `pending` | `NULL` | `NULL` | `NULL` | `NULL` | `NULL` | `2026-11-30 10:00:00+00` | `2026-11-30 10:00:00+00` |
-| 2. Pause succeeded (SnapshotJob `Ready`) | Same record updated | `9f1c2e3d-4b5a-6789-abcd-ef0123456789` | `a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d` | `ready` | `NULL` | `s3://airuntime-snapshots/org-proj-default/a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d/sj-9f1c2e3d-4b5a-6789-abcd-ef0123456789.tar.zst` | `4294967296` | `3a7bd3e2360a3d29eea436fcfb7e44c735d117c42d1c1835420b6b9942dd4f1b` | `{"pod": {"image": "harbor.neev.work/gpu/vllm:0.1.5", "cpu": "8", "memory": "64Gi"}, "node": {"gpuModel": "NVIDIA GeForce RTX 5090", "gpuCount": 1, "driverVersion": "570.86.15", "runscVersion": "release-20261109.0"}}` | `2026-11-30 10:00:00+00` | `2026-11-30 10:02:10+00` |
-| 2. Pause failed (SnapshotJob `Failed`, VRAM > 5 GB) — instead of the row above | Same record updated | `9f1c2e3d-4b5a-6789-abcd-ef0123456789` | `a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d` | `failed` | `gpu_memory_exceeds_threshold` | `NULL` | `NULL` | `NULL` | `NULL` | `2026-11-30 10:00:00+00` | `2026-11-30 10:00:05+00` |
-| 3. `POST /resume` failed (after a `ready` pause) | Same record updated; snapshot kept | `9f1c2e3d-4b5a-6789-abcd-ef0123456789` | `a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d` | `ready` | `resume_failed` | `s3://airuntime-snapshots/org-proj-default/a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d/sj-9f1c2e3d-4b5a-6789-abcd-ef0123456789.tar.zst` | `4294967296` | `3a7bd3e2360a3d29eea436fcfb7e44c735d117c42d1c1835420b6b9942dd4f1b` | `{"pod": {"image": "harbor.neev.work/gpu/vllm:0.1.5", "cpu": "8", "memory": "64Gi"}, "node": {"gpuModel": "NVIDIA GeForce RTX 5090", "gpuCount": 1, "driverVersion": "570.86.15", "runscVersion": "release-20261109.0"}}` | `2026-11-30 10:00:00+00` | `2026-11-30 12:05:00+00` |
-| 3. `POST /resume` succeeded (after a `ready` pause) | Record deleted, snapshot deleted from S3 | — | — | — | — | — | — | — | — | — | — |
+| Request / event | status | failure_reason | storage_uri | size_bytes | sha256 | build_descriptor |
+|---|---|---|---|---|---|---|
+| `POST /pause` accepted | `pending` | `NULL` | `NULL` | `NULL` | `NULL` | `NULL` |
+| Pause succeeded | `ready` | `NULL` | `s3://airuntime-snapshots/.../sj-9f1c.tar.zst` | `4294967296` | `3a7bd3e2...` | `{"gpuModel": "RTX 5090", ...}` |
+| Pause failed (VRAM > 5 GB) | `failed` | `gpu_memory_exceeds_threshold` | `NULL` | `NULL` | `NULL` | `NULL` |
+| Resume failed | `ready` | `resume_failed` | unchanged | unchanged | unchanged | unchanged |
+| Resume succeeded | record deleted | | | | | |
 
 A pause ends as either `ready` or `failed`, never both. A `ready` record is deleted only after a successful resume.
 - **Automatic Cleanup (`ON DELETE CASCADE`):** If the customer deletes the AIRuntime, all associated snapshots are automatically pruned.
