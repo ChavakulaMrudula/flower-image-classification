@@ -232,10 +232,7 @@ When a user triggers Resume (`POST .../airuntimes/{id}/resume`), all workloads f
 8. **vLLM Wake & Resume (vLLM only):**
    - Calls `POST /wake_up` to re-allocate the KV cache in GPU memory.
    - Calls `POST /resume` to re-enable request handling.
-9. **Health Check, Return to Service & Cleanup:**
-   - The container's readiness probe returns HTTP 200 OK.
-   - `airuntime-operator` marks the pod Ready, restores serving endpoints, and updates `AIRuntime` phase to `Running` in the API server.
-   - `airuntime-service` updates status to `Running`, emits `RESUME` to billing, deletes the snapshot archive from S3, and deletes the snapshot record from the database.
+9. - `airuntime-service` updates status to `Running`, emits `RESUME` to billing, deletes the snapshot archive from S3, and deletes the snapshot record from the database.
 
 #### Resume Sequence Diagram
 
@@ -266,7 +263,6 @@ sequenceDiagram
     opt vLLM Workload
         A->>A: POST /wake_up and POST /resume
     end
-    A->>A: health check passes (200 OK)
     O->>O: pod ready, restore serving endpoints
     O->>K: update AIRuntime phase Running
     S->>K: watch / status sync sees Running
