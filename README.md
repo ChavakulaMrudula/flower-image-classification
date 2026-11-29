@@ -68,48 +68,33 @@ flowchart LR
     subgraph CP["Control Plane (CP)"]
         direction TB
         U["Customer"] -->|"POST /pause or /resume"| AS["airuntime-service<br/>(API, Eligibility, GPU Reservation)"]
+        AS -->|"Sets spec.paused / spec.restore"| CR["AIRuntime CR"]
     end
 
     subgraph DP["Data Plane (DP - Regional Kubernetes Cluster)"]
-        direction TB
-
-        subgraph K8S["Kubernetes Control Plane"]
-            direction TB
-            KAPI["Kube-API Server<br/>(Hosts AIRuntime CR & SnapshotJob CR)"]
-        end
-
         AO["airuntime-operator<br/>(AIRuntime Reconciler)"]
 
-        subgraph WorkerNodes["GPU Worker Nodes"]
-            direction LR
-
-            subgraph SourceNode["Source GPU Node (Pause)"]
-                direction TB
-                AG["sandbox-sr-operator<br/>(DaemonSet)"]
-                P1["Source Pod"]
-                CKPT["Local Checkpoint"]
-                AG -->|"1. VRAM Check & Detach"| P1
-                P1 -->|"2. runsc checkpoint"| CKPT
-            end
-
-            subgraph TargetNode["Target GPU Node (Resume)"]
-                direction TB
-                CSI["Checkpoint CSI Driver<br/>(DaemonSet Plugin)"]
-                P2["Restored Pod<br/>(runsc restore)"]
-                CSI -->|"Mounts volume before start"| P2
-            end
+        subgraph SourceNode["Source GPU Node (Pause)"]
+        direction TB
+            SJ["SnapshotJob CR"] -->|"Reconciles"| AG["sandbox-sr-operator<br/>(DaemonSet)"]
+            AG -->|"1. VRAM Threshold Check & Detach"| P1["Source Pod"]
+            P1 -->|"2. runsc checkpoint<br/>(Capture CPU state & RAM)"| CKPT["Local Checkpoint"]
         end
+
+        subgraph TargetNode["Target GPU Node (Resume)"]
+            direction TB
+            CSI["Checkpoint CSI Driver<br/>(DaemonSet Plugin)"] -->|"Mounts volume before start"| P2["Restored Pod<br/>(runsc restore)"]
+        end
+
+        AO -->|"Creates SnapshotJob CR"| SJ
+        AO -->|"Schedules pod with CSI volume"| P2
     end
 
     S3[("S3 Object Storage<br/>airuntime-snapshots bucket")]
 
-    AS -->|"1. Patches spec.paused / spec.restore"| KAPI
-    KAPI -->|"2. Watches AIRuntime CR"| AO
-    AO -->|"3. Creates SnapshotJob CR"| KAPI
-    KAPI -->|"4. Watches assigned SnapshotJob"| AG
-    CKPT -->|"5. Streams checkpoint"| S3
-    AO -->|"Schedules restored pod"| KAPI
-    S3 -.->|"Downloads checkpoint on restore"| CSI
+    CR -->|"Watches CR"| AO
+    CKPT -->|"3. Streams checkpoint"| S3
+    S3 -.->|"Downloads checkpoint when scheduled"| CSI
 ```
 
 ### Eligibility and Pre-requisites
@@ -120,32 +105,35 @@ For a runtime to support pause and resume, it must meet the following core requi
 2. **Supported Billing Plans:** Both On-Demand and Reserved plans are supported:
    - *On-Demand:* GPU compute billing freezes to **$0.00** immediately upon pause, and the GPU is released to the shared pool.
    - *Reserved:* The user can still pause/resume their workload state cleanly; existing committed reservation terms continue under their contract.
-3. **Attached Network Storage:** If a persistent network volume is attached to the runtime, it remains bound to that runtime while paused and is safely re-attached upon resume.
 
 ---
 
-### Pause Flow
+### Implementation Plan: Standard Snapshot Flow
 
-The pause flow executes sequentially across the control plane, operator, and node agent:
+The node agent (`sandbox-sr-operator`) pauses and resumes GPU containers using `runsc` and `cuda-checkpoint`.
 
-1. **airuntime-service (Control Plane):** When the user triggers Pause via the API (`POST .../pause`), the service verifies that the runtime is running and pausable. It then updates the Kubernetes cluster by patching the `AIRuntime` custom resource (`AIRuntime` CR) with `spec.paused: true`.
-2. **airuntime-operator (Data Plane):** The operator watches the `AIRuntime` CR. Upon detecting `spec.paused: true`, it inspects the running pod's details (node name, container ID, and memory limits) and creates a `SnapshotJob` CR in the Kubernetes API server.
-3. **sandbox-snapshot-agent (`sandbox-sr-operator` DaemonSet):** Reconciles the `SnapshotJob` on the GPU node using the **Standard Pause Flow**:
-   - **Pre-check & GPU VRAM Threshold Check:** Inspects active GPU VRAM usage.
-     - **If VRAM > Threshold:** Aborts snapshot capture. Does **not** take a CUDA checkpoint. Marks `SnapshotJob` as `Failed` (or `Rejected`) with reason `gpu_memory_exceeds_threshold`. The platform acknowledges to the user that the runtime **cannot be paused** (leaving the container running without data loss, or allowing the user to explicitly stop it if they wish to release compute).
-     - **If VRAM ≤ Threshold:** Proceeds with snapshot capture.
-   - **Freeze Container:** Halts container cgroups processes to prevent filesystem and memory drift.
-   - **CUDA Detach:** Executes `cuda-checkpoint` to safely detach `/dev/nvidia*` device handles and suspend remaining CUDA state.
-   - **runsc Checkpoint:** Captures CPU process memory into a local snapshot directory (~120 MB to <500 MB in seconds).
-   - **Stream to S3:** Compresses and uploads the checkpoint directly to S3 (`airuntime-snapshots` bucket), then marks `SnapshotJob` as `Ready`.
-4. **airuntime-operator & airuntime-service:**
-   - If `Ready`:
-     - `sandbox-sr-operator` provides the S3 location, size, sha256, and node hardware facts (GPU model, driver version, `runsc` build).
-     - `airuntime-service` saves this record into the `airuntime_snapshots` database table, storing the pod specs and hardware facts in the `build_descriptor` column.
-     - `airuntime-operator` deletes the pod. Runtime phase transitions to `Paused`. Compute billing freezes to $0.00.
-   - If `gpu_memory_exceeds_threshold`: Pod remains running, `spec.paused` is cleared, and runtime returns to `Running` with a warning condition. The user receives an explicit acknowledgment (`400 gpu_memory_exceeds_threshold` / console alert) that pause cannot proceed because active VRAM exceeds the threshold, prompting them to explicitly stop if they wish to terminate compute billing.
+#### Standard Pause Flow (Executed by `sandbox-sr-operator`)
 
-#### Sequence
+1. **Pre-checks & Threshold Check:**
+   `sandbox-sr-operator` verifies node scratch disk space and queries current GPU VRAM utilization for the container.
+   - **If VRAM > 5 GB (`vramThresholdMB: 5120`):**
+     - Skips the CUDA checkpoint and marks the `SnapshotJob` as `Failed` with reason `gpu_memory_exceeds_threshold`.
+     - Cancels the pause and keeps the container running to protect active workload state.
+     - Returns `400 gpu_memory_exceeds_threshold` to the user, explaining that pause in v1 is capped at 5 GB (uploading in ~2 minutes at ~40 MB/s) and advising them to use `Stop` if they want to release the GPU.
+   - **If VRAM ≤ 5 GB:**
+     - The operator continues with step 2.
+2. **CUDA Lock (`--action lock`):**
+   Executes `cuda-checkpoint --action lock` to pause CUDA execution on running container processes.
+3. **CUDA Checkpoint & Detach (`--action checkpoint`):**
+   Executes `cuda-checkpoint --action checkpoint`, which copies active GPU memory into host CPU RAM, closes open `/dev/nvidia*` driver handles, and safely detaches the physical GPU.
+4. **runsc Checkpoint:**
+   Executes `runsc checkpoint` to dump the container CPU state and memory (including the copied GPU context in host RAM) to nodes local disk.
+5. **Stream to S3:**
+   Compresses snapshot files with `zstd` and streams directly to S3 bucket `airuntime-snapshots`. Marks `SnapshotJob` as `Ready`.
+6. **Save BuildDescriptor to Snapshot Table:**
+   Once upload finishes, `airuntime-service` writes a record into the `airuntime_snapshots` table, storing the S3 URI, size, sha256, and the `build_descriptor` JSON (pod specifications + node GPU hardware facts).
+
+#### Pause Sequence Diagram
 
 ```mermaid
 sequenceDiagram
@@ -183,33 +171,6 @@ sequenceDiagram
 
 ---
 
-### Implementation Plan: Standard Snapshot Flow
-
-The node agent (`sandbox-sr-operator`) pauses and resumes GPU containers using `runsc` and `cuda-checkpoint`
-
-#### Standard Pause Flow (Executed by `sandbox-sr-operator`)
-
-1. **Pre-checks & Threshold Check:**
-   `sandbox-sr-operator` verifies node scratch disk space and queries current GPU VRAM utilization for the container.
-   - **If VRAM > 5 GB (`vramThresholdMB: 5120`):**
-     - Skips the CUDA checkpoint and marks the `SnapshotJob` as `Failed` with reason `gpu_memory_exceeds_threshold`.
-     - Cancels the pause and keeps the container running to protect active workload state.
-     - Returns `400 gpu_memory_exceeds_threshold` to the user, explaining that pause in v1 is capped at 5 GB (uploading in ~2 minutes at ~40 MB/s) and advising them to use `Stop` if they want to release the GPU.
-   - **If VRAM ≤ 5 GB:**
-     - The operator continues with step 2.
-2. **Freeze Container:**
-   Pauses all threads in the container cgroup to prevent state modification during capture.
-3. **CUDA Detach:**
-   Runs `cuda-checkpoint` to safely detach `/dev/nvidia*` device handles and save minimal residual driver state into host RAM.
-4. **runsc Checkpoint:**
-   Executes `runsc checkpoint` to dump container memory and CPU state to local scratch space (~120 MB in ~1.8 seconds).
-5. **Stream to S3:**
-   Compresses snapshot files with `zstd` and streams directly to S3 bucket `airuntime-snapshots`. Marks `SnapshotJob` as `Ready`.
-6. **Save BuildDescriptor to Snapshot Table:**
-   Once upload finishes, `airuntime-service` writes a record into the `airuntime_snapshots` table, storing the S3 URI, size, sha256, and the `build_descriptor` JSON (pod specifications + node GPU hardware facts).
-
----
-
 ### vLLM Pause Flow
 
 Running the standard flow directly on vLLM causes a `TCPStore` connection error on restore due to active distributed communication sockets. To avoid this, vLLM calls `POST /pause` and `POST /sleep` before capture to drain traffic and release kv_cache from GPU memory. Once VRAM drops below the threshold, all remaining pause and resume steps follow the standard flow:
@@ -217,8 +178,8 @@ Running the standard flow directly on vLLM causes a `TCPStore` connection error 
 1. **Drain Engine:** Calls `POST /pause` to complete in-flight requests and stop new traffic.
 2. **Release KV Cache:** Calls `POST /sleep` to free the KV cache from GPU memory.
 3. **Threshold Check:** Confirms that active GPU VRAM is below the threshold.
-4. **Freeze Container:** Halts container processes to prevent state modifications.
-5. **CUDA Detach:** Runs `cuda-checkpoint` to safely detach `/dev/nvidia*` handles.
+4. **CUDA Lock (`--action lock`):** Runs `cuda-checkpoint --action lock` to pause CUDA execution.
+5. **CUDA Checkpoint & Detach (`--action checkpoint`):** Runs `cuda-checkpoint --action checkpoint`, copying remaining GPU context into host CPU RAM and safely detaching `/dev/nvidia*` device handles.
 6. **runsc Checkpoint:** Captures the container snapshot via `runsc checkpoint`.
 7. **Stream to S3:** Compresses and streams the checkpoint archive to S3.
 8. **Save BuildDescriptor to Snapshot Table:** Records the S3 archive URI, size, sha256, and `build_descriptor` JSON in `airuntime_snapshots`.
@@ -231,32 +192,179 @@ On resume, after the standard GPU re-attachment, `POST /wake_up` re-allocates th
 
 When a user triggers Resume (`POST .../airuntimes/{id}/resume`), all workloads follow the same standardized flow:
 
-1. **Compatibility Check:**
-   `airuntime-service` checks the snapshot's `BuildDescriptor` in the database to ensure the target region has an available GPU with an identical GPU model, driver version, and `runsc` build.
-2. **GPU Reservation & Scheduling:**
-   The service reserves the matching GPU through inventory and schedules the restored pod onto the target node.
-3. **CSI Checkpoint Download:**
-   The Checkpoint CSI driver downloads the snapshot from S3 and mounts it into the targeted node before container startup.
-4. **runsc Restore:**
-   `runsc restore` starts the container directly from the mounted checkpoint files.
-5. **CUDA Re-attachment:**
-   `sandbox-sr-operator` invokes `cuda-checkpoint --action restore` and `--action unlock` to rebind the container's processes to the newly assigned physical GPU.
-6. **vLLM Wake & Resume (vLLM only):**
-   - Calls `POST /wake_up` to restore and re-allocate the KV cache in GPU memory.
-   - Calls `POST /resume` to resume the engine and re-enable request processing.
-7. **Health Check & Traffic Restoration:**
-   The container's standard readiness probe or health endpoint returns HTTP 200 OK. `airuntime-operator` marks the pod Ready and re-attaches it to the Service endpoints. Status updates to `Running`.
+1. **User Request & Validation:**
+   The customer calls `POST /api/v1/orgs/{org_id}/projects/{project_id}/airuntimes/{id}/resume`. `airuntime-service` checks permissions, verifies the runtime is in `Paused` phase, and loads the active snapshot record (object storage URI, sha256 checksum, size, and `build_descriptor`).
+2. **Compatibility Check & GPU Reservation:**
+   `airuntime-service` compares the snapshot's `build_descriptor` with regional inventory to ensure an identical GPU card (matching GPU model, NVIDIA driver version, and `runsc` build) is available. It reserves the GPU via inventory and transitions runtime phase to `Resuming`.
+3. **Restore Pod Spec Reconstruction (CSI Gate & gVisor Annotation):**
+   `airuntime-service` reconstructs the pod spec for restore
+   - **gVisor Restore Annotation:** Injects `dev.gvisor.internal.restore.host-image-path: <scratch-root>/<snapshot_id>/checkpoint` under `metadata.annotations`.
+   - **Checkpoint CSI Gate Volume (`ckpt-gate`):** Adds an ephemeral-inline volume to `spec.volumes` using driver `checkpoint.csi.neev.io`:
+     ```yaml
+     volumes:
+     - name: ckpt-gate
+       csi:
+         driver: checkpoint.csi.neev.io
+         volumeAttributes:
+           objectRef: s3://airuntime-snapshots/<namespace>/<runtime_id>/<snapshot_id>.tar.zst
+           sha256: <recorded-sha256>
+           restoreId: <snapshot_id>
+     ```
+   - Patches the `AIRuntime` CR with the reconstructed pod spec and sets `spec.restore: true`.
+4. **Scheduling & CSI Checkpoint Download:**
+   `airuntime-operator` creates the restore pod on the reserved GPU node. Before calling the container runtime to create the container, the Checkpoint CSI driver downloads the snapshot from S3 onto the node's host path (`<scratch-root>/<snapshot_id>/checkpoint/`) and verifies its sha256 checksum.
+5. **runsc Restore:**
+   `runsc restore` starts the container directly from the downloaded checkpoint files on the host path.
+6. **CUDA Re-attachment (`sandbox-sr-operator`):**
+   Executes `cuda-checkpoint --action restore` (re-attaches the physical GPU and restores GPU memory) and `cuda-checkpoint --action unlock` (unfreezes execution threads).
+7. **vLLM Wake & Resume (vLLM only):**
+   - Calls `POST /wake_up` to re-allocate the KV cache in GPU memory.
+   - Calls `POST /resume` to re-enable request handling.
+8. **Health Check, Return to Service & Cleanup:**
+   - The container's readiness probe returns HTTP 200 OK.
+   - `airuntime-operator` marks the pod Ready and re-attaches it to the Service endpoints.
+   - `airuntime-service` updates status to `Running`, emits `RESUME` to billing, deletes the snapshot archive from S3, and deletes the snapshot record from the database.
+
+#### Resume Sequence Diagram
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as Customer (console)
+    participant S as airuntime-service
+    participant O as airuntime-operator
+    participant A as sandbox-snapshot-agent<br/>(GPU node)
+    participant B as Object storage<br/>(airuntime-snapshots)
+
+    U->>S: POST .../airuntimes/{id}/resume
+    S->>S: validate, Paused → Resuming, check build_descriptor
+    S->>S: reserve GPU, build restore spec (CSI gate + gVisor annotation)
+    S->>O: spec.restore = true
+    S-->>U: 202 Resuming
+    O->>A: schedule pod with CSI volume
+    A->>B: download snapshot from S3 and mount
+    A->>A: runsc restore (cuda-checkpoint)
+    opt vLLM Workload
+        A->>A: POST /wake_up and POST /resume
+    end
+    A->>A: health check passes (200 OK)
+    O->>O: pod ready, restore serving endpoints
+    O->>S: status sync sees Running
+    S->>S: RESUME to billing, audit
+    S->>B: delete snapshot from S3
+    S->>S: delete snapshot record
+```
 
 ---
 
 ### API
 
-Pause and resume are exposed as two standard endpoints on an AIRuntime:
+Pause and resume are two actions on an AIRuntime. Neither takes a request body; the
+runtime is named by the path. Both are asynchronous: they return `202` with the runtime
+in its transitional status, and the customer follows progress with
+`GET .../airuntimes/{airuntime_id}`.
 
-| Method | Endpoint | Description |
-|---|---|---|
-| `POST` | `/api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes/{airuntime_id}/pause` | Pauses the runtime. If active GPU memory exceeds the v1 threshold, pause is rejected with `400 gpu_memory_exceeds_threshold`, acknowledging to the user that pause cannot proceed and leaving the runtime running safely. |
-| `POST` | `/api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes/{airuntime_id}/resume` | Restores the runtime on a matching GPU and continues execution from the saved snapshot. |
+Errors use the standard `ErrorResponse` body:
+
+```json
+{ "code": "invalid_status", "message": "The GPU Instance must be Running to pause." }
+```
+
+The AIRuntime status enum gains `Pausing`, `Paused` and `Resuming`. `AIRuntimeResponse`
+gains one field, `lastOperationError`, set when the last pause or resume did not
+complete and cleared by the next successful one:
+
+```json
+"lastOperationError": {
+  "operation": "pause",
+  "code": "gpu_memory_exceeds_threshold",
+  "message": "Active GPU memory is above the 5 GB pause limit. The runtime is still running. Stop it to release the GPU."
+}
+```
+
+#### Pause
+
+**Request**
+
+```
+POST /api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes/{airuntime_id}/pause
+```
+
+No request body.
+
+**Responses**
+
+- **`202 Accepted`**: the pause has started. Body: `AIRuntimeResponse`.
+
+  ```json
+  {
+    "id": "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
+    "name": "my-vllm-runtime",
+    "region": "as-south-1",
+    "status": "Pausing",
+    "reason": null,
+    "lastOperationError": null
+  }
+  ```
+
+- **`400 invalid_status`**: the runtime is not `Running`. Body: `ErrorResponse`.
+- **`400 pause_not_supported`**: the runtime is not eligible, for example a reserved or
+  spot plan, or not a gVisor runtime. Body: `ErrorResponse`.
+- **`401 unauthorized`**, **`404 not_found`**, **`500 internal_server_error`**: as for
+  every AIRuntime API. Body: `ErrorResponse`.
+
+**Result, seen on `GET`**
+
+- **Paused**: `status: "Paused"`. The GPU is released and compute billing has stopped.
+- **Refused by the threshold**: `status: "Running"`, with `lastOperationError.code`
+  `gpu_memory_exceeds_threshold`. The runtime was never frozen and keeps serving.
+- **Failed**: `status: "Running"`, with `lastOperationError.code`
+  `insufficient_memory_headroom` or `pause_failed`. The runtime was rolled back and
+  keeps serving.
+
+The threshold is reported on `GET`, not as a `400` on the `POST`, because GPU memory is
+measured on the node after the pre-pause step (for vLLM, after the engine sleeps).
+
+#### Resume
+
+**Request**
+
+```
+POST /api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes/{airuntime_id}/resume
+```
+
+No request body.
+
+**Responses**
+
+- **`202 Accepted`**: a matching GPU is reserved and the restore has started. Body:
+  `AIRuntimeResponse`.
+
+  ```json
+  {
+    "id": "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
+    "name": "my-vllm-runtime",
+    "region": "as-south-1",
+    "status": "Resuming",
+    "reason": null,
+    "lastOperationError": null
+  }
+  ```
+
+- **`400 invalid_status`**: the runtime is not `Paused`. Body: `ErrorResponse`.
+- **`400 snapshot_incompatible`**: no node in the region has the GPU model, driver and
+  `runsc` version the snapshot was taken on. Body: `ErrorResponse`.
+- **`400 insufficient_resources`**: no matching GPU is free right now. The runtime stays
+  `Paused` and can be resumed later. Body: `ErrorResponse`.
+- **`401 unauthorized`**, **`404 not_found`**, **`500 internal_server_error`**: as for
+  every AIRuntime API. Body: `ErrorResponse`.
+
+**Result, seen on `GET`**
+
+- **Running**: `status: "Running"`. The workload continues from the saved snapshot and
+  compute billing has restarted.
+- **Failed**: `status: "Paused"`, with `lastOperationError.code` `resume_failed`. The
+  GPU is released, the snapshot is kept, and resume can be retried.
 
 ---
 
