@@ -68,59 +68,39 @@ The architecture is structured around three core components:
 - **Checkpoint CSI driver:** Downloads the checkpoint from S3 object storage
   and mounts it to the restored pod on the assigned node before the container starts.
 
-
 ```mermaid
-sequenceDiagram
-    autonumber
-    actor U as Customer (Console)
-    participant S as airuntime-service
-    participant O as airuntime-operator
-    participant A as sandbox-snapshot-agent (GPU Node)
-    participant B as Object Storage (airuntime-snapshots)
-
-    U->>S: POST .../airuntimes/{id}/pause
-    S->>S: Validate request
-    S->>S: Running → Pausing
-    S->>S: Create snapshot record
-    S->>O: Set spec.paused = true
-    S-->>U: 202 Accepted (Pausing)
-
-    O->>O: Set serving condition = false
-    Note over O: Pod is removed from Service endpoints
-    O->>A: Create SnapshotJob
-
-    A->>A: Pre-check available memory, GPU VRAM and scratch disk
-
-    alt GPU VRAM ≤ Configured Threshold
-        Note over A: Standard Checkpoint Flow
-        A->>A: Freeze container
-        A->>A: Run gVisor checkpoint with CUDA checkpoint
-        A->>A: Compress checkpoint data
-        A->>B: Multipart upload + SHA-256
-        B-->>A: Upload confirmation
-        A->>O: SnapshotJob Ready (location, size, SHA-256, GPU facts)
-        O->>O: Delete pod and release GPU claim
-        O->>O: Set phase = Paused
-        O->>S: Sync status (Paused)
-        S->>S: Save checkpoint metadata
-        S->>S: Release GPU reservation
-        S->>S: Send PAUSE event to billing
-        S->>S: Record audit event
-
-    else GPU VRAM > Configured Threshold
-        Note over A: Skip CUDA checkpointing
-        A->>O: SnapshotJob Failed (gpu_memory_exceeds_threshold)
-        O->>O: Restore serving condition
-        O->>O: Keep workload running
-        O->>S: Sync status (Running + PauseFailed)
-        S->>S: Retain GPU reservation
-        S->>S: Record pause failure in audit
-        S-->>U: Pause failed: Active GPU VRAM exceeds threshold
-        Note over U,S: Workload remains running. Customer must stop the workload to release compute resources.
+flowchart LR
+    subgraph CP["Control Plane (CP)"]
+        direction TB
+        U["Customer"] -->|"POST /pause or /resume"| AS["airuntime-service<br/>(API, Eligibility, GPU Reservation)"]
+        AS -->|"Sets spec.paused / spec.restore"| CR["AIRuntime CR"]
     end
+
+    subgraph DP["Data Plane (DP - Regional Kubernetes Cluster)"]
+        AO["airuntime-operator<br/>(AIRuntime Reconciler)"]
+
+        subgraph SourceNode["Source GPU Node (Pause)"]
+        direction TB
+            SJ["SnapshotJob CR"] -->|"Reconciles"| AG["sandbox-sr-operator<br/>(DaemonSet)"]
+            AG -->|"1. VRAM Threshold Check & Detach"| P1["Source Pod"]
+            P1 -->|"2. runsc checkpoint<br/>(Capture CPU state & RAM)"| CKPT["Local Checkpoint"]
+        end
+
+        subgraph TargetNode["Target GPU Node (Resume)"]
+            direction TB
+            CSI["Checkpoint CSI Driver<br/>(DaemonSet Plugin)"] -->|"Mounts volume before start"| P2["Restored Pod<br/>(runsc restore)"]
+        end
+
+        AO -->|"Creates SnapshotJob CR"| SJ
+        AO -->|"Schedules pod with CSI volume"| P2
+    end
+
+    S3[("S3 Object Storage<br/>airuntime-snapshots bucket")]
+
+    CR -->|"Watches CR"| AO
+    CKPT -->|"3. Streams checkpoint"| S3
+    S3 -.->|"Downloads checkpoint when scheduled"| CSI
 ```
-
-
 
 ### Eligibility and Pre-requisites
 
@@ -144,10 +124,10 @@ The pause flow executes sequentially across the control plane, operator, and nod
      - **If VRAM ≤ Threshold:** Proceeds with snapshot capture.
    - **Freeze Container:** Halts container cgroups processes to prevent filesystem and memory drift.
    - **CUDA Detach:** Executes `cuda-checkpoint` to safely detach `/dev/nvidia*` device handles and suspend remaining CUDA state.
-   - **runsc Checkpoint:** Captures CPU process memory into a local snapshot directory .
+   - **runsc Checkpoint:** Captures CPU process memory into a local snapshot directory (~120 MB to <500 MB in seconds).
    - **Stream to S3:** Compresses and uploads the checkpoint directly to S3 (`airuntime-snapshots` bucket), then marks `SnapshotJob` as `Ready`.
 4. **airuntime-operator & airuntime-service:**
-   - If `Ready`: Deletes the pod . Sets runtime phase to `Paused`. Billing freezes compute charge to $0.00.
+   - If `Ready`: Deletes the pod and releases GPU claim. Sets runtime phase to `Paused`. Billing freezes compute charge to $0.00.
    - If `gpu_memory_exceeds_threshold`: Pod remains running, `spec.paused` is cleared, and runtime returns to `Running` with a warning condition. The user receives an explicit acknowledgment (`400 gpu_memory_exceeds_threshold` / console alert) that pause cannot proceed because active VRAM exceeds the threshold, prompting them to explicitly stop if they wish to terminate compute billing.
 
 #### Sequence
@@ -188,7 +168,7 @@ sequenceDiagram
 
 ---
 
-### Implementation Plan:
+### Implementation Plan: Unified Standard Flow
 
 In accordance with architectural principles, the system implements **zero workload-specific branching** inside the node agent:
 - No custom endpoints for vLLM, Triton, PyTorch, or Jupyter in `sandbox-sr-operator`.
@@ -264,13 +244,31 @@ When a user triggers Resume (`POST .../airuntimes/{id}/resume`), all workloads f
 
 ---
 
+### Network Bandwidth & Transfer Speed
+
+To ensure fast pause and resume operations, network throughput between GPU worker nodes and the S3 storage endpoint must be considered:
+
+- **Current Measured Baseline:** Upload speed is currently constrained at ~40 MB/s, causing a 19 GB snapshot to take ~14 minutes to upload. Download speed currently reaches ~108 MB/s.
+- **Why Phase 1 Limits VRAM:** Because of the 40 MB/s upload bottleneck, uploading 19 GB+ CUDA snapshots causes prolonged pause times. Capping Phase 1 snapshots to the threshold ensures checkpoints remain small (<500 MB) and upload in seconds.
+- **Future Link Upgrade:** Upgrading network links (e.g. 10 Gbps dedicated throughput to S3) will allow larger snapshots in future phases.
+
+---
+
+### Snapshot Compression
+
+`sandbox-sr-operator` streams the checkpoint to S3 without writing a separate compressed archive to disk:
+- Checkpoint files are packed with `tar`, compressed with `zstd` across parallel workers, and uploaded via multipart stream.
+- **Configurable Settings:** Configured via `SNAPSHOT_COMPRESS_LEVEL` (default: `better`) and `SNAPSHOT_COMPRESS_WORKERS` (default: `8`) in the operator DaemonSet manifest.
+
+---
+
 ### API
 
 Pause and resume are exposed as two standard endpoints on an AIRuntime:
 
 | Method | Endpoint | Description |
 |---|---|---|
-| `POST` | `/api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes/{airuntime_id}/pause` | Pauses the runtime. If active GPU memory exceeds the Phase 1 threshold, it falls back to a stop, setting status to `Stopped` (`gpu_memory_exceeds_threshold`). |
+| `POST` | `/api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes/{airuntime_id}/pause` | Pauses the runtime. If active GPU memory exceeds the Phase 1 threshold, pause is rejected with `400 gpu_memory_exceeds_threshold`, acknowledging to the user that pause cannot proceed and leaving the runtime running safely. |
 | `POST` | `/api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes/{airuntime_id}/resume` | Restores the runtime on a matching GPU and continues execution from the saved snapshot. |
 
 ---
@@ -308,8 +306,8 @@ Billing follows strict event ordering:
 2. **Snapshot Storage Billed Without Grace Period:**
    - Once uploaded, snapshot size (`capacity_gb`) is sent to `billing-service` (`product_id: "storage"`, `storage_type: "snapshot"`, `lifecycle_action: "create"`).
    - Storage is billed hourly while the snapshot exists.
-3. **Fallback to Stop Billing:**
-   - If pause falls back to stop due to VRAM threshold, standard stop billing applies: compute drops to $0.00 and zero snapshot storage charges are incurred.
+3. **Billing when Pause is Rejected (VRAM > Threshold):**
+   - The runtime remains in `Running` status; normal compute billing continues unchanged since workload execution was not interrupted.
 4. **Billing on Resume:**
    - Compute charges resume only after the new pod is running and healthy. The snapshot is deleted from S3, terminating snapshot storage charges.
 
