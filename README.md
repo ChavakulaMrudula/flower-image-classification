@@ -99,13 +99,15 @@ flowchart LR
     subgraph DP["Data Plane: regional Kubernetes cluster"]
         direction LR
         subgraph API["Kubernetes API server (regional DP cluster)"]
+            direction TB
             CR["AIRuntime CR"]
+            SJ["SnapshotJob CR"]
         end
         CR --> AO["airuntime-operator<br/>(watches AIRuntime CR)"]
 
         subgraph PAUSE["Pause: source GPU node"]
             direction LR
-            SJ["SnapshotJob CR"] --> AG["sandbox-sr-operator:<br/>GPU memory check (≤ 5 GB),<br/>CUDA suspend,<br/>container checkpoint"]
+            AG["sandbox-sr-operator<br/>(sandbox-snapshot-agent):<br/>GPU memory check (≤ 5 GB),<br/>CUDA suspend,<br/>container checkpoint"]
         end
 
         subgraph RESUME["Resume: target GPU node"]
@@ -114,9 +116,11 @@ flowchart LR
             CSI --> RS["runsc restore,<br/>CUDA resume,<br/>pod Ready"]
         end
 
-        AO -->|"spec.paused:<br/>create SnapshotJob"| SJ
+        AO -->|"spec.paused:<br/>create SnapshotJob<br/>(stored in API server)"| SJ
+        SJ -->|"agent watches API server,<br/>picks up the job, executes it"| AG
         AO -->|"spec.restore:<br/>create restore pod"| RP
-        AG -->|"SnapshotJob Ready"| AO
+        AG -->|"updates SnapshotJob: Ready"| SJ
+        SJ -->|"sees Ready"| AO
         RS -->|"pod Ready"| AO
     end
 
