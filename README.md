@@ -24,7 +24,6 @@ from where it left off in just a few seconds without reloading models from scrat
   users are charged only for the snapshot storage.
 - A paused runtime can resume on any available GPU card of the same model and driver
   version within the same region, without requiring the same GPU card it was paused on.
-- Standard, infrastructure-level lifecycle for GPU workloads.
 - In Phase 1, the maximum active GPU memory threshold is set to **5 GB**. With current S3 upload speeds of ~40 MB/s (~2.4 GB/min), a 5 GB snapshot uploads within ~2 minutes. Workloads exceeding 5 GB active VRAM are rejected for pause (`gpu_memory_exceeds_threshold`) to avoid lengthy 14+ minute uploads, leaving the runtime safely running and advising the user to explicitly stop if they wish to release compute.
 - Once resumed, the saved snapshot is deleted and the workload continues running.
 
