@@ -163,90 +163,159 @@ sequenceDiagram
     S->>S: save checkpoint details, release GPU reservation
     S->>S: PAUSE to billing, audit
 ```
+
+### Workload Snapshot Strategies & Lifecycle
+
+The platform determines the snapshot capture and resume strategy declaratively based on the workload type:
+
 #### Snapshot Execution Strategy
 
-The agent on the node does not guess what is inside the container. Instead, `airuntime-operator` passes declarative instructions directly inside the `SnapshotJob` CR spec:
+The node agent does not guess how to handle a container. Instead, `airuntime-operator` declaratively injects the snapshot profile and parameters directly into the `SnapshotJob` CR spec:
 
 ```yaml
+apiVersion: sandbox.neevcloud.com/v1alpha1
+kind: SnapshotJob
+metadata:
+  name: sj-airuntime-123
+  namespace: org-proj-default
 spec:
-  nodeName: "stg-nc-workload1-worker-3"  # Target GPU node assigned to execute the job
+  nodeName: "stg-nc-workload1-worker-3"  # Target GPU node executing the capture
   podName: "airuntime-xyz"
   containerID: "containerd://..."
-  profile: "vllm"                        # Strategy: "vllm" (Light Snapshot) or "standard" (Full)
-  vllmPort: 8000                         # Control port for sleep mode (vLLM only)
+  profile: "vllm"                        # Workload Profile: "vllm" or "standard"
+  vllmPort: 8000                         # vLLM internal control port (vllm profile only)
 ```
 
-**How `sandbox-sr-operator` behaves based on `spec.profile`:**
-- **When `profile: "vllm"`:** The agent calls the pod's internal control endpoint on `vllmPort` to enter sleep mode (level 2). This frees model weights and drops temporary KV cache, reducing GPU VRAM below 500 MB before the snapshot is taken.
-- **When `profile: "standard"` (PyTorch, TensorFlow, Jupyter):** The agent skips sleep mode entirely. It directly freezes the container, invokes `cuda-checkpoint` to suspend active GPU state into host RAM, and captures the full memory snapshot.
+`sandbox-sr-operator` inspects `spec.profile` and executes the dedicated workflow below:
 
-**How `sandbox-sr-operator` reports completion:**
-Once the snapshot archive is uploaded to S3, `sandbox-sr-operator` detects the local node's hardware facts and updates the `SnapshotJob` status:
-- Injects hardware metadata into `build_descriptor` (GPU model, driver version, GPU count, and `runsc` build).
-- Records the S3 storage URI, archive size, and sha256 checksum.
-- Sets `status.phase = Ready` so `airuntime-operator` can delete the pod and release the physical GPU.
-#### How the snapshot is taken
+---
 
-The snapshot process varies depending on the workload:
+#### 1. vLLM Workload Flow (Lightweight Snapshot)
 
-- **vLLM:** The engine is put into sleep mode (level 2) to offload model weights and KV cache from GPU memory before checkpointing.
-- **PyTorch, TensorFlow, Triton, Jupyter, and Ubuntu-based workloads:** The GPU memory state is captured as it is, without first offloading model weights or KV cache.
+vLLM GPU memory consists almost entirely of model weights and temporary KV cache. Instead of copying massive weights to disk, vLLM clears its memory before checkpointing:
 
-##### vLLM workloads: Sleep, then suspend and checkpoint
+1. **Pre-checks:** `sandbox-sr-operator` verifies the pod has required memory headroom and the host node has enough scratch disk space.
+2. **Drain & Pause Engine:** The operator notifies the vLLM engine via `vllmPort` to stop accepting new requests and complete in-flight tokens.
+3. **Release VRAM (Sleep Level 2):** Calls vLLM's sleep endpoint (`/sleep?level=2`). vLLM releases all model weights and discards temporary KV cache, dropping active GPU VRAM to under 500 MB.
+4. **Freeze Container:** Halts all container processes and threads.
+5. **CUDA Detach:** `cuda-checkpoint` pauses active GPU tasks, saves the small remaining CUDA driver context to host RAM, and cleanly detaches `/dev/nvidia*` device handles.
+6. **runsc Checkpoint:** Takes a fast, lightweight memory snapshot via `runsc checkpoint` (<500 MB).
+7. **Stream to S3:** Streams the compressed archive directly to `s3://airuntime-snapshots/...` and marks the `SnapshotJob` status `Ready`.
+8. **Teardown & Release GPU:** `airuntime-operator` terminates the pod, releasing the physical GPU back to the cluster.
 
-The GPU memory of a vLLM runtime consists almost entirely of model weights and KV cache. Before taking the container snapshot:
-- **Model weights** already exist on the local node cache and in storage, so they do not need to be saved in the checkpoint.
-- **KV cache (in-flight token memory)** is simply dropped on pause. When resumed, vLLM starts with an empty cache and computes tokens as new requests arrive.
+---
 
-1. **Pre-check:** Before touching the workload, `sandbox-sr-operator` confirms on the host node that the pod has sufficient memory headroom and the node has enough scratch disk space. If either check fails, the pause is safely rejected.
-2. **Pause Engine:** `sandbox-sr-operator` pauses the vLLM engine, stops accepting new requests, and finishes any in-flight requests.
-3. **Free GPU Memory (Sleep Level 2):** Using sleep level 2, vLLM releases the model weights and clears the KV cache from GPU memory, reducing GPU VRAM usage to under 500 MB.
-4. **Freeze Container:** `sandbox-sr-operator` halts all user processes and threads inside the container.
-5. **CUDA Suspension:** `cuda-checkpoint` pauses active GPU tasks, copies the small remaining CUDA context into host RAM, and disconnects the container from the physical GPU.
-6. **runsc Checkpoint:** Once the GPU is disconnected, `sandbox-sr-operator` takes the lightweight memory snapshot using `runsc checkpoint`.
-7. **Upload to S3:** The compressed checkpoint is uploaded to the S3 snapshot bucket.
-8. **Report & Completion:** `sandbox-sr-operator` records the hardware metadata, checkpoint location, and snapshot status as `Ready` on the `SnapshotJob`. 
+#### 2. Standard Workload Flow (PyTorch, TensorFlow, Triton, Jupyter)
 
-##### Standard Workloads (PyTorch, TensorFlow, Triton, Jupyter): Full Snapshot
+For general AI training and fine-tuning workloads, in-memory states (model parameters, optimizer momentum, gradients) cannot be discarded and must be preserved:
 
-For standard templates, the entire GPU memory state (including model weights, optimizer state, and training progress) is captured into the snapshot.
+1. **Pre-checks:** Confirms host node RAM and scratch disk can absorb the container's working set plus GPU VRAM without causing an Out-Of-Memory (OOM) error.
+2. **Freeze Container:** Halts all user processes and training loops.
+3. **CUDA Suspension & VRAM Transfer:** `cuda-checkpoint` pauses GPU execution, transfers all allocated GPU VRAM across the PCIe bus into host RAM, and detaches the physical GPU driver handles.
+4. **runsc Checkpoint:** Captures the full memory state (CPU memory + evacuated GPU VRAM) via `runsc checkpoint`.
+5. **Stream to S3:** Compresses the full checkpoint with zstd and streams it to S3 object storage with sha256 checksum validation.
+6. **Teardown & Release GPU:** Marks `SnapshotJob` as `Ready` so `airuntime-operator` can delete the pod and release the physical GPU.
 
-1. **Pre-check:** Before touching the workload, `sandbox-sr-operator` confirms on the host node that:
-   -  **Sufficient Memory:** The pod must have enough available memory to handle its normal container workload along with the additional GPU memory (VRAM) copied into host RAM during checkpointing.
-   - **Sufficient Disk Space:** The GPU node must have enough local scratch disk space to store the complete checkpoint data before it is uploaded to S3.
-   If either check fails, the job is rejected safely and the workload continues running without downtime.
-2. **Freeze the container:** `sandbox-sr-operator` halts all user processes and threads in the container.
-3. **CUDA suspension:** `cuda-checkpoint` pauses active GPU tasks, transfers all GPU VRAM into host RAM, and disconnects the container from the physical GPU.
-4. **runsc checkpoint:** Once the GPU state is suspended, `sandbox-sr-operator` captures the memory checkpoint using `runsc checkpoint`.
-5. **Upload to S3:** The checkpoint directory is compressed with zstd and streamed to the `airuntime-snapshots` S3 bucket as a multipart upload with sha256 verification.
-6. **Report & Completion:** `sandbox-sr-operator` records the hardware metadata (GPU model, driver version, `runsc` version) alongside the checkpoint URI, size, and sha256 checksum in the `SnapshotJob` status, marking it `Ready`.
+---
+
+#### How `sandbox-sr-operator` Reports Completion
+
+Once the snapshot archive finishes uploading to S3:
+- Injects node hardware facts into `build_descriptor` (GPU model, driver version, GPU count, and `runsc` build).
+- Records `storage_uri`, archive size in bytes, and sha256 checksum on `SnapshotJob.status`.
+- Sets `status.phase = Ready`, signaling `airuntime-operator` to release compute resources.
+
+### Model Weight Sources for vLLM and Triton vLLM
+
+The light snapshot leaves the model weights out of the checkpoint, so on resume they are loaded again from a durable copy. There are two sources. `airuntime-service` picks one at pause and records it in the `BuildDescriptor` (source, model ID, revision or path, and a hash of the weight files). If neither source applies, the runtime is paused with a full snapshot instead, so a paused runtime never depends on weights that cannot be found.
+
+| Source | Used when |
+|---|---|
+| **Approach 1: S3 (`validated-models`)** | The model is a catalog model and is `ready` in the region's `validated-models` bucket |
+| **Approach 2: Network volume (PVC)** | The model was loaded from a path under the runtime's volume mount (`$NEEV_WORKSPACE_DIR`, `/data` by default) |
+
+Triton with the vLLM backend uses the light snapshot only through one of these sources. It frees and reloads the model with Triton's model control API (Triton runs with `--model-control-mode=explicit`), because vLLM's sleep and wake endpoints are not available inside Triton. Otherwise Triton uses the standard flow.
+
+#### Approach 1: Download from S3 (`validated-models`)
+
+The weights come from aimodels-service's `validated-models` bucket, the regional S3 bucket of catalog models filled by the hydrator. The node cache on the GPU node holds a local copy for fast reloads.
+
+**Pause**
+- **vLLM:** the light snapshot flow above (pause engine, sleep level 2, freeze, `cuda-checkpoint`, `runsc checkpoint`, upload). `sandbox-sr-operator` records the model ID, revision and weight hash.
+- **Triton vLLM:** `sandbox-sr-operator` lists the loaded models (`POST /v2/repository/index`), unloads each one (`POST /v2/repository/models/<model>/unload`) to free GPU memory, records the models with their revision and weight hash, then freezes, runs `cuda-checkpoint` and `runsc checkpoint`, and uploads.
+
+**Resume**
+- **Scheduling:** `airuntime-service` prefers a matching node whose node cache already holds the same revision. If none is free, it picks any matching node, and the weights are downloaded from `validated-models` into that node's cache before the container starts.
+- **vLLM:** `cuda-checkpoint` restore, then wake the weights, `reload_weights` from the node cache, wake the KV cache, reset the prefix cache and resume the engine.
+- **Triton vLLM:** `cuda-checkpoint` restore, then load each recorded model again (`POST /v2/repository/models/<model>/load`) from the node cache, and wait for `/v2/health/ready` before returning to service.
+
+**Drawbacks**
+- **Catalog models only.** A model that is not in `validated-models` cannot use this source.
+- **One revision only.** The hydrator keeps only the latest revision of each model. Revision pinning, and keeping a revision while a paused runtime needs it, are required so resume loads the same weights the snapshot was taken with.
+- **Slow without the node cache.** On today's 1 Gbps network a 15 GB model takes about 2.5 minutes to download from S3, against seconds from the node's local disk.
+- **The node cache is new work.** The node-level cache and the record of which models each node holds do not exist yet and must be built for the "prefer a cached node" step.
+- **Triton vLLM is not tested.** Unloading and loading through Triton's model control API needs a PoC on another card.
+
+#### Approach 2: Network volume (PVC)
+
+The weights are files on the runtime's own network volume. Our vLLM and Triton vLLM templates already put the Hugging Face cache (`HF_HOME`) and Triton's model repository (`$NEEV_WORKSPACE_DIR/triton/models`) on the volume, so models downloaded with the default settings land there. The volume stays when the pod is deleted and is attached again on resume.
+
+**Pause**
+- **vLLM:** the light snapshot flow above. `sandbox-sr-operator` checks that the model path is under `$NEEV_WORKSPACE_DIR` and records the path and weight hash.
+- **Triton vLLM:** the same unload steps as in Approach 1, after checking that the model repository and the weights its `model.json` points to are under `$NEEV_WORKSPACE_DIR`. The paths and weight hashes are recorded.
+
+**Resume**
+- **Scheduling:** any matching node. No weight download is needed, because the volume is attached to the restored pod.
+- **vLLM:** `cuda-checkpoint` restore, then wake the weights, `reload_weights` from the volume path, wake the KV cache, reset the prefix cache and resume the engine.
+- **Triton vLLM:** `cuda-checkpoint` restore, then load each recorded model again from `$NEEV_WORKSPACE_DIR/triton/models`, and wait for `/v2/health/ready` before returning to service.
+- **Hash check:** before reloading, the weight hash is compared with the one recorded at pause. A mismatch fails the resume with `400 model_weights_unavailable`.
+
+**Drawbacks**
+- **Slower reload.** The volume is network storage, so on today's 1 Gbps network a 15 GB model takes about 2–3 minutes to reload on every resume, against seconds from the node's local disk.
+- **Uses the customer's storage.** Large models take volume space and can go past the 100 GB free tier.
+- **Slow first start.** The first start downloads the model from Hugging Face onto the volume.
+- **One copy per customer.** Every customer stores their own copy of the same model.
+- **Shared storage load.** Many runtimes resuming at once compete for the same Ceph storage.
+- **Files can change while running.** The customer can replace the model files after they were loaded, which the hash check catches at resume.
+- **Triton vLLM is not tested.** Unloading and loading through Triton's model control API needs a PoC on another card.
 
 
 ### Resume flow and scheduling
 
 1. **User Request & Validation:** The user triggers Resume (`POST .../airuntimes/{id}/resume`). `airuntime-service` checks user permissions and verifies the runtime is `Paused`.
-2. **Compatibility check:** `airuntime-service` checks the snapshot's `BuildDescriptor` in the database to confirm a matching node exists (same GPU model, driver version, and `runsc` build). If incompatible, the request is rejected with `400 checkpoint_incompatible`.
+2. **Compatibility check:** `airuntime-service` checks the snapshot's `BuildDescriptor` in the database to confirm a matching node exists (same GPU model, driver version, and `runsc` build). If incompatible, the request is rejected with `400 snapshot_incompatible`.
 3. **GPU Reservation:** `airuntime-service` reserves a matching GPU via inventory (preferring the node it was paused on), updates status to `Resuming`, and sets `spec.restore` on the `AIRuntime` CR.
 4. **Pod Creation & Checkpoint Delivery:** `airuntime-operator` schedules the restored pod onto the reserved node. Before the container starts, both the checkpoint and model weights are downloaded onto the node:
    - **Model weights (vLLM only):** If the node cache does not have them, the validated model weights are downloaded into the node cache before container start.
    - **Checkpoint:** The Checkpoint CSI driver downloads the checkpoint from S3, verifies its sha256, and mounts it before container start.
+
    `runsc restore` then starts the container from the mounted checkpoint.
 5. **GPU State Restoration & Workload Resume:**
    Once `runsc restore` starts the container processes in memory, `sandbox-sr-operator` on the target GPU node reconnects them to the newly allocated GPU:
    - **Standard Workloads (PyTorch, TensorFlow, Triton, Jupyter):**
-     - `sandbox-sr-operator` runs `cuda-checkpoint --action restore`, which copies the GPU memory pages from host RAM directly into the physical GPU's VRAM and unlocks the processes. The workload immediately continues execution from where it left off.
+     - `sandbox-sr-operator` restores the saved GPU memory from host RAM directly into physical GPU VRAM and unlocks the processes, allowing the workload to continue execution immediately.
    - **vLLM Workloads:**
-       - **Restore GPU Connection:** `sandbox-sr-operator` runs `cuda-checkpoint --action restore` to reconnect the container to the newly allocated GPU.
-       - **Wake Up & Reload Weights:** Wakes the vLLM engine from sleep mode and reloads model weights directly from the local node cache into GPU memory in under 1 second.
-       - **Resume Engine:** Resumes the vLLM scheduler so the model immediately starts answering inference queries.
+     1. **Restore GPU Connection:** `sandbox-sr-operator` runs `cuda-checkpoint --action restore` to reconnect the container to the newly allocated GPU.
+     2. **Wake Up & Reload Weights:** Wakes the vLLM engine from sleep mode and reloads model weights directly from the local node cache into GPU memory in under 1 second.
+     3. **Resume Engine:** Resumes the vLLM scheduler so the model immediately starts answering inference queries.
 6. **Return to Service:** Once the pod `/health` endpoint returns 200 OK, `airuntime-operator` reconnects the pod to Service endpoints to receive traffic, and `airuntime-service` sets status to `Running`.
 
-### Snapshot Network & Transfer Optimization
+### Network Bandwidth & Transfer Speed
 
 To make pause and resume fast for larger workloads (such as 19 GB–40 GB full snapshots), the network link limit between the GPU worker nodes and the S3 storage endpoint must be increased:
 
 - **Current Measured Baseline:** Upload speed is currently constrained at ~40 MB/s, causing a 19 GB snapshot to take several minutes to upload. Download speed currently reaches ~108 MB/s.
 - **Link Speed Upgrade:** Upgrading the network link limit (e.g., to 10 Gbps dedicated throughput to S3) will make snapshot uploads and downloads significantly faster, drastically reducing pause hold times and accelerating workload resume.
+
+### Snapshot Compression
+
+The checkpoint is never written to disk a second time in compressed form. `sandbox-sr-operator` streams it: the checkpoint files are joined with tar, compressed with zstd by several workers in parallel, cut into parts, and several parts are uploaded to S3 at the same time.
+
+- **How the level works:** a higher zstd level searches harder for repeated data, so the snapshot gets smaller but compression uses more CPU. The slowest step of the stream sets the pause time.
+- **Why a stronger level today:** the network uploads at ~40 MB/s, while 8 zstd workers compress far faster than that even at the `better` level. The network is the bottleneck, so every GB saved by compression is about 25 seconds less upload. An 18.3 GB vLLM checkpoint was 16.3 GB at `fastest` and ~13 GB at `default`. `better` is expected to be slightly smaller than `default` and is to be measured.
+- **Settings:** the level is set with `SNAPSHOT_COMPRESS_LEVEL` (`fastest`, `default`, `better` or `best`) and the workers with `SNAPSHOT_COMPRESS_WORKERS`, in the `sandbox-sr-operator` manifest, so it can be changed without a code change. The platform uses `better` with 8 workers, against zstd's default level with 4 workers before.
+- **After the network upgrade:** at 10–25 Gbps the network can outrun the compressor. The level is then lowered to `default` or `fastest`, or workers are added if the node has spare CPU.
+- **Not used:** `best`, because model weights barely compress and the extra CPU gains almost nothing; and `runsc --compression`, which runs on a single core and merges the checkpoint into one file, turning off direct writes and bringing back the risk of running out of host memory.
 
 ### API
 
@@ -278,6 +347,22 @@ CREATE INDEX idx_airuntime_snapshots_airuntime_id ON airuntime_snapshots(airunti
 - **Automatic Cleanup (`ON DELETE CASCADE`):** Connects the snapshot directly to its AIRuntime. When a customer deletes the AIRuntime, the database automatically deletes its snapshot too, preventing leftover records.
 - **Fast Resume Compatibility Checks:** The `build_descriptor` JSONB column stores container specifications and GPU hardware details (GPU model, driver version, `runsc` version). On resume, `airuntime-service` inspects this column directly in milliseconds before placing reservations, eliminating any need to download snapshots from S3 upfront.
 
+### Billing
+
+Billing transitions occur in strict order across GPU compute, snapshot storage, and attached volumes:
+
+1. **GPU Compute Billing Pauses Immediately:**
+   - As soon as the `SnapshotJob` completes and the pod is deleted, `airuntime-service` sends a subscription event with `lifecycle_action: "pause"` to `billing-service`.
+   - The GPU compute charge drops to **$0.00 immediately**. Compute billing remains frozen for the entire duration the runtime is paused.
+2. **Snapshot Storage Billed from the Moment It Is Captured (No Grace Period):**
+   - The moment the snapshot upload to S3 completes, `airuntime-service` extracts its size in gigabytes (`capacity_gb` from `SnapshotJob.status.sizeBytes`) and sends a storage event to `billing-service` (`product_id: "storage"`, `storage_type: "snapshot"`, `lifecycle_action: "create"`).
+   - Storage usage is recorded on an hourly basis from the minute it is captured until it is deleted upon resume or runtime deletion.
+3. **Attached Volumes (PVC):**
+   - Persistent network volumes retain customer data and continue normal storage billing while paused.
+4. **Billing on Resume:**
+   - When the user clicks Resume, a `lifecycle_action: "resume"` event is sent to `billing-service` **only after** the new GPU pod is scheduled, running, and passes health checks.
+   - Once the workload resumes, the snapshot is deleted from S3, ending the snapshot storage charge immediately.
+
 ### Security and tenancy
 
 Snapshots contain customer data (model weights, prompts, and memory context) and follow strict platform security controls:
@@ -305,24 +390,9 @@ Snapshots contain customer data (model weights, prompts, and memory context) and
 
 ## Rejected approaches
 
-- **A customer-selectable restore mode.** The single platform mode restores on the
-  original card and on any other card of the same model, so a choice adds complexity
-  and would require taking two checkpoints at every pause.
-- **gVisor's built-in GPU capture.** Its checkpoint restores only onto the exact same
-  GPU card, so a runtime could not resume once that card is taken.
-- **Marking the runtime `Paused` before the upload finishes.** A node failure would
-  lose the checkpoint.
-- **Keeping checkpoints only on the node.** No resume on another node, and a node
-  failure would lose every checkpoint on it.
-- **Cloning the volume instead of freezing.** A live checkpoint with a clone is the
-  drift PR #2409 hit.
-- **A new capture agent and resource for AIRuntime, or a separate descriptor.** Both
-  would duplicate the SnapshotJob, reconciler and BuildDescriptor already implemented
-  for sandboxes.
-- **vLLM sleep level 1 (weights kept in host memory).** The weights would be copied
-  into the pod's memory and end up inside the checkpoint, so it would be as large as
-  without offload. Level 2 is used instead, with the weights reloaded through
-  `reload_weights` after waking.
-- **Keeping vLLM weights and KV cache in the checkpoint.** They make up most of the
-  GPU memory, so the checkpoint and the upload would be several times larger.
-- **External KV cache offloading (LMCache / Redis).** The concept of LMCache will be utilized in `aimodel` for model-serving caching. For `airuntime` pause and resume, it is intentionally excluded for now to keep the pause and resume workflow simple, robust, and free of external database infrastructure. Instead, vLLM releases weights and clears the temporary KV cache via sleep (level 2), reloading weights from the local node cache in under 1 second and recomputing tokens on demand upon resume.
+| Rejected Approach | Why It Was Rejected |
+|---|---|
+| **CPU-Only Snapshot** (Skipping CUDA checkpoint) | Fails with runtime panic (`nvproxy` crash) because running CUDA processes keep `/dev/nvidia*` device handles open. |
+| **Same-Card-Only Restore** (Memory without hardware detach) | Binds snapshot to one physical card; cannot resume if that card is busy or fails. |
+| **External KV Cache Offload** (LMCache / Redis) | Requires managing external Redis clusters across all regions; LMCache will be used in `aimodel` for serving-level cache sharing instead. |
+| **Storing Weights Only on Node Disk** | Local cache is temporary and lost if the node reboots or the workload resumes on another node. |
