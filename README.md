@@ -73,25 +73,26 @@ runtime's region. `airuntime-service` patches it there directly, through its cli
 that region's cluster.
 
 ```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 60, "rankSpacing": 90, "padding": 20}}}%%
 flowchart LR
-    U["Customer"] -->|"POST /pause<br/>POST /resume"| A1
+    U["Customer"] -->|"1P: POST /pause<br/>1R: POST /resume"| A1
 
     subgraph CP["Control Plane: airuntime-service"]
         direction LR
-        A1["Authenticate (JWT / API key),<br/>authorize (OPA)"] --> A2["Load runtime from DB<br/>(org, project, region)"]
-        A2 --> Q{"pause or<br/>resume?"}
+        A1["Authenticate (JWT / API key),<br/>authorize (OPA)"] -->|"2P / 2R"| A2["Load runtime from DB<br/>(org, project, region)"]
+        A2 -->|"3P / 3R"| Q{"pause or<br/>resume?"}
 
-        Q -->|"pause"| P1["Status is Running,<br/>runtime eligible"]
-        P1 --> P2["One transaction:<br/>snapshot record,<br/>Running → Pausing,<br/>audit entry"]
+        Q -->|"4P: pause"| P1["Status is Running,<br/>runtime eligible"]
+        P1 -->|"5P"| P2["One transaction:<br/>snapshot record,<br/>Running → Pausing,<br/>audit entry"]
 
-        Q -->|"resume"| R1["Status is Paused,<br/>load snapshot record"]
-        R1 --> R2["build_descriptor matches<br/>a GPU node"]
-        R2 --> R3["Reserve GPU<br/>(inventory-service)"]
-        R3 --> R4["Paused → Resuming,<br/>audit entry"]
+        Q -->|"4R: resume"| R1["Status is Paused,<br/>load snapshot record"]
+        R1 -->|"5R"| R2["build_descriptor matches<br/>a GPU node"]
+        R2 -->|"6R"| R3["Reserve GPU<br/>(inventory-service)"]
+        R3 -->|"7R"| R4["Paused → Resuming,<br/>audit entry"]
 
-        P2 --> K1
-        R4 --> K1
-        K1["Update AIRuntime CR"] --> RET["Return 202<br/>Pausing / Resuming"]
+        P2 -->|"6P"| K1
+        R4 -->|"8R"| K1
+        K1["Update AIRuntime CR"] -->|"9P / 11R"| RET["Return 202<br/>Pausing / Resuming"]
 
         SYNC["Status sync:<br/>Paused → save snapshot, stop billing<br/>Running → resume billing, delete snapshot"]
     end
@@ -103,7 +104,7 @@ flowchart LR
             CR["AIRuntime CR"]
             SJ["SnapshotJob CR"]
         end
-        CR --> AO["airuntime-operator<br/>(watches AIRuntime CR)"]
+        CR -->|"10P / 12R"| AO["airuntime-operator<br/>(watches AIRuntime CR)"]
 
         subgraph PAUSE["Pause: source GPU node"]
             direction LR
@@ -112,25 +113,25 @@ flowchart LR
 
         subgraph RESUME["Resume: target GPU node"]
             direction LR
-            RP["Restore pod<br/>(checkpoint volume)"] --> CSI["Checkpoint CSI driver:<br/>download, verify sha256,<br/>mount"]
-            CSI --> RS["runsc restore,<br/>CUDA resume,<br/>pod Ready"]
+            RP["Restore pod<br/>(checkpoint volume)"] -->|"14R: scheduled to node"| CSI["Checkpoint CSI driver:<br/>download, verify sha256,<br/>mount"]
+            CSI -->|"16R"| RS["runsc restore,<br/>CUDA resume,<br/>pod Ready"]
         end
 
-        AO -->|"spec.paused:<br/>create SnapshotJob<br/>(stored in API server)"| SJ
-        SJ -->|"agent watches API server,<br/>picks up the job, executes it"| AG
-        AO -->|"spec.restore:<br/>create restore pod"| RP
-        AG -->|"updates SnapshotJob: Ready"| SJ
-        SJ -->|"sees Ready"| AO
-        RS -->|"pod Ready"| AO
+        AO -->|"11P: spec.paused:<br/>create SnapshotJob<br/>(stored in API server)"| SJ
+        SJ -->|"12P: agent watches API server,<br/>picks up the job, executes it"| AG
+        AO -->|"13R: spec.restore:<br/>create restore pod"| RP
+        AG -->|"14P: updates SnapshotJob: Ready"| SJ
+        SJ -->|"15P: sees Ready"| AO
+        RS -->|"17R: pod Ready"| AO
     end
 
     S3[("Object storage<br/>airuntime-snapshots")]
 
-    K1 -->|"1. get AIRuntime CR"| CR
-    K1 -->|"2. patch spec.paused = true<br/>or spec.restore"| CR
-    AG -->|"upload"| S3
-    S3 -->|"download"| CSI
-    AO -->|"phase Paused / Running"| SYNC
+    K1 -->|"7P / 9R: get AIRuntime CR"| CR
+    K1 -->|"8P: patch spec.paused = true<br/>10R: patch spec.restore"| CR
+    AG -->|"13P: upload"| S3
+    S3 -->|"15R: download"| CSI
+    AO -->|"16P: phase Paused<br/>18R: phase Running"| SYNC
 ```
 
 ### Eligibility and Pre-requisites
