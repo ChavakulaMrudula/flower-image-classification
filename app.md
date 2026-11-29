@@ -69,6 +69,7 @@ The architecture is structured around three core components:
   and mounts it to the restored pod on the assigned node before the container starts.
 
 
+```mermaid
 sequenceDiagram
     autonumber
     actor U as Customer (Console)
@@ -112,12 +113,13 @@ sequenceDiagram
         O->>O: Restore serving condition
         O->>O: Keep workload running
         O->>S: Sync status (Running + PauseFailed)
-        S->>S: Delete failed snapshot record
         S->>S: Retain GPU reservation
         S->>S: Record pause failure in audit
         S-->>U: Pause failed: Active GPU VRAM exceeds threshold
         Note over U,S: Workload remains running. Customer must stop the workload to release compute resources.
     end
+```
+
 
 
 ### Eligibility and Pre-requisites
