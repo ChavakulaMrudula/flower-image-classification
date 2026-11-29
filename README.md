@@ -1,4 +1,4 @@
-# RFC: AIRuntime GPU Pause and Resume (v1: Standard Flow)
+# RFC: AIRuntime GPU Pause and Resume
 
 ## Problem Statement
 
@@ -109,9 +109,6 @@ For a runtime to support pause and resume, it must meet the following core requi
 ---
 
 ### Implementation Plan: Standard Snapshot Flow
-
-> [!NOTE]
-> **Component Identity:** The terms **`sandbox-sr-operator`** and **`sandbox-snapshot-agent`** refer to the **same component**: the node-level DaemonSet agent running on every GPU worker node. It directly accesses node-local `runsc`, `/dev/nvidia*` device handles, and host scratch disks to execute all pause and restore operations on worker node containers.
 
 #### Standard Pause Flow
 
