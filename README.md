@@ -138,13 +138,13 @@ When a user triggers Pause (`POST .../airuntimes/{id}/pause`), the runtime is pa
      /var/lib/cuda-checkpoint/cuda-checkpoint --action lock --pid <cuda-pid>
    ```
 6. **CUDA Checkpoint & Detach (`--action checkpoint`):**
-   Executes `cuda-checkpoint --action checkpoint`, which copies active GPU memory into host CPU RAM, closes open `/dev/nvidia*` driver handles, and safely detaches the physical GPU. It runs once for each locked CUDA process:
+   Executes `cuda-checkpoint --action checkpoint`, which copies active GPU memory into CPU RAM, closes open `/dev/nvidia*` driver handles, and safely detaches the physical GPU. It runs once for each locked CUDA process:
    ```bash
    runsc --root /run/containerd/runsc/k8s.io exec <container-id> \
      /var/lib/cuda-checkpoint/cuda-checkpoint --action checkpoint --pid <cuda-pid>
    ```
 7. **runsc Checkpoint:**
-   Executes `runsc checkpoint` to dump the container CPU state and memory (including the copied GPU context in host RAM) to the node's local disk:
+   Executes `runsc checkpoint` to dump the container CPU state and memory (including the copied GPU context in CPU RAM) to the node's local disk:
    ```bash
    runsc --root /run/containerd/runsc/k8s.io checkpoint \
      --image-path=/var/lib/neev-checkpoint-scratch/<snapshot-id>/checkpoint \
@@ -162,38 +162,96 @@ When a user triggers Pause (`POST .../airuntimes/{id}/pause`), the runtime is pa
 #### Pause Flow Diagram
 
 ```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 60, "rankSpacing": 90, "padding": 20}}}%%
 flowchart LR
+    U["Customer"]
+
     subgraph CP["Control Plane (CP)"]
         direction TB
-        U["Customer"] -->|"1. POST /pause"| AS["airuntime-service<br/>validate Running,<br/>phase Pausing"]
-        AS -->|"2. create snapshot record"| DB[("airuntime-service DB")]
+        AS["airuntime-service"]
+        DB[("airuntime-service DB")]
     end
 
     subgraph DP["Data Plane (DP - Regional Kubernetes Cluster)"]
-        CR["AIRuntime CR<br/>(Kubernetes API server)"]
+        direction LR
+        subgraph API["Kubernetes API server"]
+            direction TB
+            CR["AIRuntime CR"]
+            SJ["SnapshotJob CR"]
+        end
+
         AO["airuntime-operator"]
-        SJ["SnapshotJob CR<br/>(Kubernetes API server)"]
 
         subgraph Node["GPU Node"]
             direction TB
-            AG["sandbox-sr-operator"] -->|"7. pre-check,<br/>VRAM ≤ 5 GB"| P1["Runtime Pod"]
-            P1 -->|"8. cuda-checkpoint<br/>lock + checkpoint<br/>(GPU memory → host RAM)"| P2["GPU detached"]
-            P2 -->|"9. runsc checkpoint"| CKPT["Local checkpoint"]
+            AG["sandbox-sr-operator<br/>(sandbox-snapshot-agent)"]
+            POD["Runtime Pod<br/>(gVisor container)"]
+            CKPT["Local checkpoint<br/>(node disk)"]
         end
     end
 
     S3[("S3 Object Storage<br/>airuntime-snapshots bucket")]
 
-    AS -->|"3. patch spec.paused = true"| CR
-    CR -->|"4. watch"| AO
-    AO -->|"5. create"| SJ
-    SJ -->|"6. watch (pinned to node)"| AG
-    CKPT -->|"10. zstd + multipart upload"| S3
-    AG -->|"11. SnapshotJob Ready<br/>(URI, size, sha256, GPU facts)"| SJ
-    SJ -->|"12. watch Ready"| AO
-    AO -->|"13. delete pod + GPU claim,<br/>phase Paused"| CR
-    CR -->|"14. status sync: Paused"| AS
-    AS -->|"15. save build_descriptor,<br/>stop compute billing"| DB
+    U -->|"1. POST /pause"| AS
+    AS -->|"2. validate Running,<br/>create snapshot record,<br/>phase Pausing"| DB
+    AS -->|"3. patch spec.paused = true<br/>(returns 202 Pausing)"| CR
+    CR -->|"4. operator watches,<br/>sees spec.paused"| AO
+    AO -->|"5. create SnapshotJob<br/>(stored in API server)"| SJ
+    SJ -->|"6. agent watches,<br/>claims job for its node"| AG
+    AG -->|"7. VRAM check (≤ 5 GB)"| POD
+    AG -->|"8. cuda-checkpoint lock"| POD
+    AG -->|"9. cuda-checkpoint checkpoint<br/>(GPU memory → CPU RAM)"| POD
+    POD -->|"10. runsc checkpoint"| CKPT
+    CKPT -->|"11. zstd + multipart upload"| S3
+    AG -->|"12. update SnapshotJob Ready<br/>(URI, size, sha256, GPU facts)"| SJ
+    SJ -->|"13. operator sees Ready"| AO
+    AO -->|"14. delete pod + GPU claim,<br/>phase Paused"| CR
+    CR -->|"15. status sync: Paused"| AS
+    AS -->|"16. save build_descriptor,<br/>stop compute billing"| DB
+```
+
+#### Pause Sequence Diagram
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as Customer
+    participant S as airuntime-service
+    participant D as airuntime-service DB
+    participant K as Kubernetes API server
+    participant O as airuntime-operator
+    participant A as sandbox-sr-operator<br/>(GPU node)
+    participant P as Runtime Pod
+    participant B as S3<br/>(airuntime-snapshots)
+
+    U->>S: POST .../airuntimes/{id}/pause
+    S->>S: check permissions, status Running
+    S->>D: create snapshot record, phase Pausing
+    S->>K: patch AIRuntime CR (spec.paused = true)
+    S-->>U: 202 Pausing
+    K-->>O: watch: spec.paused = true
+    O->>K: create SnapshotJob CR
+    K-->>A: watch: SnapshotJob for this node
+    A->>P: check active VRAM
+    alt VRAM ≤ 5 GB
+        A->>P: cuda-checkpoint --action lock
+        A->>P: cuda-checkpoint --action checkpoint (GPU memory → CPU RAM)
+        A->>P: runsc checkpoint (to node disk)
+        A->>B: zstd + multipart upload, sha256
+        A->>K: update SnapshotJob Ready (URI, size, sha256, GPU facts)
+        K-->>O: watch: SnapshotJob Ready
+        O->>K: delete pod + GPU claim, phase Paused
+        K-->>S: status sync: Paused
+        S->>D: save URI, size, sha256, build_descriptor
+        S->>S: stop compute billing
+    else VRAM > 5 GB
+        A->>K: update SnapshotJob Failed (gpu_memory_exceeds_threshold)
+        K-->>O: watch: SnapshotJob Failed
+        O->>K: phase Running
+        K-->>S: status sync: Running
+        S->>K: patch AIRuntime CR (spec.paused = false)
+        S->>D: mark snapshot record failed, set reason
+    end
 ```
 
 ---
@@ -216,7 +274,7 @@ Pausing vLLM without these steps causes a `TCPStore` connection error on restore
    runsc --root /run/containerd/runsc/k8s.io exec <container-id> \
      /var/lib/cuda-checkpoint/cuda-checkpoint --action lock --pid <cuda-pid>
    ```
-5. **CUDA Checkpoint & Detach (`--action checkpoint`):** Runs `cuda-checkpoint --action checkpoint`, copying remaining GPU context into host CPU RAM and safely detaching `/dev/nvidia*` device handles.
+5. **CUDA Checkpoint & Detach (`--action checkpoint`):** Runs `cuda-checkpoint --action checkpoint`, copying remaining GPU context into CPU RAM and safely detaching `/dev/nvidia*` device handles.
    ```bash
    runsc --root /run/containerd/runsc/k8s.io exec <container-id> \
      /var/lib/cuda-checkpoint/cuda-checkpoint --action checkpoint --pid <cuda-pid>
