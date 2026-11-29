@@ -502,13 +502,15 @@ flowchart LR
 
         subgraph Node["Target GPU Node"]
             direction TB
-            CSI["Checkpoint CSI driver"]
-            R9["Download checkpoint,<br/>verify sha256, mount"]
-            R10["runsc restore<br/>(from mounted checkpoint)"]
+            KL["Restore pod created on this node<br/>(kubelet prepares volumes,<br/>container not started yet)"]
+            subgraph CSIPOD["Checkpoint CSI driver<br/>(DaemonSet pod running on this node)"]
+                CSI["download checkpoint from S3,<br/>verify sha256,<br/>mount into restore pod"]
+            end
+            R10["Container starts:<br/>runsc restore<br/>(from mounted checkpoint)"]
             R11["cuda-checkpoint restore + unlock<br/>(CPU RAM → GPU memory)"]
             R12["Health check 200"]
-            CSI -->|"9"| R9
-            R9 -->|"10"| R10
+            KL -->|"8. before container start,<br/>kubelet calls CSI driver"| CSI
+            CSI -->|"10. checkpoint mounted,<br/>container can start"| R10
             R10 -->|"11"| R11
             R11 -->|"12"| R12
         end
@@ -522,8 +524,8 @@ flowchart LR
     AS -->|"4. patch spec.paused = false,<br/>spec.restore (snapshot ID, URI, sha256)<br/>(returns 202 Resuming)"| CR
     CR -->|"5. operator watches,<br/>sees spec.restore"| AO
     AO -->|"6. create restore pod<br/>(GPU claim, restore annotation,<br/>CSI volume)"| RP
-    RP -->|"7. scheduled to<br/>target GPU node"| CSI
-    S3 -->|"8. checkpoint download"| CSI
+    RP -->|"7. airuntime-reconciler assigns<br/>restore pod to target GPU node"| KL
+    S3 -->|"9. download checkpoint,<br/>verify sha256"| CSI
     R12 -->|"13. pod Ready"| AO
     AO -->|"14. restore serving endpoints,<br/>phase Running"| CR
     CR -->|"15. status sync: Running"| AS
@@ -562,15 +564,17 @@ flowchart LR
 
         subgraph Node["Target GPU Node"]
             direction TB
-            CSI["Checkpoint CSI driver"]
-            R9["Download checkpoint,<br/>verify sha256, mount"]
-            R10["runsc restore<br/>(from mounted checkpoint)"]
+            KL["Restore pod created on this node<br/>(kubelet prepares volumes,<br/>container not started yet)"]
+            subgraph CSIPOD["Checkpoint CSI driver<br/>(DaemonSet pod running on this node)"]
+                CSI["download checkpoint from S3,<br/>verify sha256,<br/>mount into restore pod"]
+            end
+            R10["Container starts:<br/>runsc restore<br/>(from mounted checkpoint)"]
             R11["cuda-checkpoint restore + unlock<br/>(CPU RAM → GPU memory)"]
             R12["vLLM POST /wake_up<br/>(re-allocate KV cache)"]
             R13["vLLM POST /resume<br/>(accept requests)"]
             R14["Health check 200"]
-            CSI -->|"9"| R9
-            R9 -->|"10"| R10
+            KL -->|"8. before container start,<br/>kubelet calls CSI driver"| CSI
+            CSI -->|"10. checkpoint mounted,<br/>container can start"| R10
             R10 -->|"11"| R11
             R11 -->|"12"| R12
             R12 -->|"13"| R13
@@ -586,8 +590,8 @@ flowchart LR
     AS -->|"4. patch spec.paused = false,<br/>spec.restore (snapshot ID, URI, sha256)<br/>(returns 202 Resuming)"| CR
     CR -->|"5. operator watches,<br/>sees spec.restore"| AO
     AO -->|"6. create restore pod<br/>(GPU claim, restore annotation,<br/>CSI volume)"| RP
-    RP -->|"7. scheduled to<br/>target GPU node"| CSI
-    S3 -->|"8. checkpoint download"| CSI
+    RP -->|"7. airuntime-reconciler assigns<br/>restore pod to target GPU node"| KL
+    S3 -->|"9. download checkpoint,<br/>verify sha256"| CSI
     R14 -->|"15. pod Ready"| AO
     AO -->|"16. restore serving endpoints,<br/>phase Running"| CR
     CR -->|"17. status sync: Running"| AS
