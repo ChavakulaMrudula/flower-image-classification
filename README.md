@@ -606,7 +606,7 @@ flowchart LR
 | Pause | `POST` | `/api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes/{airuntime_id}/pause` |
 | Resume | `POST` | `/api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes/{airuntime_id}/resume` |
 
-Both endpoints identify the target AIRuntime through the request path and do not require a request body.
+Both endpoints identify the target AIRuntime through the request path.
 
 ---
 
@@ -620,32 +620,24 @@ Initiates the pause operation for a running AIRuntime.
 POST /api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes/{airuntime_id}/pause
 ```
 
-**Request Body**
-
-No request body is required.
-
 **Success Response**
 
 <badge color="success">202 Accepted</badge>
 
-The API accepts the pause request and returns the AIRuntime (`AIRuntimeResponse`, the same object returned by `GET .../airuntimes/{airuntime_id}`) with `status` set to `Pausing`. Snapshot creation continues asynchronously.
+The API accepts the pause request and returns the full AIRuntime, the same response as `GET .../airuntimes/{airuntime_id}` (as stop and start do today), with `status` set to `Pausing`. Snapshot creation continues asynchronously.
 
 ```json
 {
   "id": "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
   "name": "my-vllm-runtime",
   "region": "as-south-1",
-  "project": "my-data-science-team",
+  "project": "prj-7f3k2m9q",
   "gpuConfigID": "b2c3d4e5-f6a7-8b9c-0d1e-2f3a4b5c6d7e",
   "planId": "gpu-rtx5090-32g-8cpu-64g-ondemand-1h",
   "templateID": "tpl-vllm",
   "templateName": "vLLM Inference",
   "gpuCount": 1,
   "sshKeys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI..."],
-  "customPorts": [
-    { "name": "vllm-api", "containerPort": 8000, "protocol": "TCP", "serviceType": "External" }
-  ],
-  "udpPortRanges": [],
   "status": "Pausing",
   "reason": null,
   "createdAt": "2026-11-20T10:30:00Z",
@@ -658,6 +650,10 @@ The API accepts the pause request and returns the AIRuntime (`AIRuntimeResponse`
     "sizeGB": 100,
     "planId": "storage-network-standard-1gb-1h"
   },
+  "customPorts": [
+    { "name": "vllm-api", "containerPort": 8000, "protocol": "TCP", "serviceType": "External" }
+  ],
+  "udpPortRanges": [],
   "uiAccess": {
     "name": "JupyterLab",
     "directUrl": "http://10.10.10.10:32000",
@@ -691,32 +687,24 @@ Initiates the resume operation for a paused AIRuntime.
 POST /api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes/{airuntime_id}/resume
 ```
 
-**Request Body**
-
-No request body is required.
-
 **Success Response**
 
 <badge color="success">202 Accepted</badge>
 
-The API accepts the resume request and returns the AIRuntime (`AIRuntimeResponse`, the same object returned by `GET .../airuntimes/{airuntime_id}`) with `status` set to `Resuming`. The snapshot is restored asynchronously.
+The API accepts the resume request and returns the full AIRuntime, the same response as `GET .../airuntimes/{airuntime_id}` (as stop and start do today), with `status` set to `Resuming`. The snapshot is restored asynchronously.
 
 ```json
 {
   "id": "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
   "name": "my-vllm-runtime",
   "region": "as-south-1",
-  "project": "my-data-science-team",
+  "project": "prj-7f3k2m9q",
   "gpuConfigID": "b2c3d4e5-f6a7-8b9c-0d1e-2f3a4b5c6d7e",
   "planId": "gpu-rtx5090-32g-8cpu-64g-ondemand-1h",
   "templateID": "tpl-vllm",
   "templateName": "vLLM Inference",
   "gpuCount": 1,
   "sshKeys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI..."],
-  "customPorts": [
-    { "name": "vllm-api", "containerPort": 8000, "protocol": "TCP", "serviceType": "External" }
-  ],
-  "udpPortRanges": [],
   "status": "Resuming",
   "reason": null,
   "createdAt": "2026-11-20T10:30:00Z",
@@ -729,6 +717,10 @@ The API accepts the resume request and returns the AIRuntime (`AIRuntimeResponse
     "sizeGB": 100,
     "planId": "storage-network-standard-1gb-1h"
   },
+  "customPorts": [
+    { "name": "vllm-api", "containerPort": 8000, "protocol": "TCP", "serviceType": "External" }
+  ],
+  "udpPortRanges": [],
   "uiAccess": {
     "name": "JupyterLab",
     "directUrl": "http://10.10.10.10:32000",
