@@ -108,9 +108,9 @@ For a runtime to support pause and resume, it must meet the following core requi
 
 ---
 
-### Implementation Plan
+### Pause Flow
 
-#### Pause Flow
+#### 1. Pause
 
 When a user triggers Pause (`POST .../airuntimes/{id}/pause`), the runtime is paused as follows:
 
@@ -120,7 +120,7 @@ When a user triggers Pause (`POST .../airuntimes/{id}/pause`), the runtime is pa
    `airuntime-service` patches `spec.paused = true` on the `AIRuntime` Custom Resource (CR) in the **Kubernetes API Server**, returning `202 Pausing` to the user.
 3. **SnapshotJob Creation (`airuntime-operator`):**
    `airuntime-operator` watches the `AIRuntime` CR. Upon detecting `spec.paused = true`, it creates the `SnapshotJob` CR and keeps it in the **Kubernetes API Server**.
-4. **Node Pre-checks & VRAM Threshold Check:**
+4. **VRAM Threshold Check:**
    `sandbox-sr-operator` (`sandbox-snapshot-agent`) watches the API server, claims the `SnapshotJob` on its worker node, and inspects the container:
    - **If active VRAM > 5 GB (`vramThresholdMB: 5120`):**
      - The workload is not touched: no CUDA lock, no checkpoint. `sandbox-sr-operator` marks the `SnapshotJob` `Failed` with reason `gpu_memory_exceeds_threshold`.
@@ -158,8 +158,6 @@ When a user triggers Pause (`POST .../airuntimes/{id}/pause`), the runtime is pa
 9. **Pod Deletion, Database Record & Teardown:**
    - `airuntime-operator` sees `SnapshotJob` `Ready`, deletes the pod and GPU claim, and updates `AIRuntime` phase to `Paused` in the API server. Compute billing stops ($0.00).
    - `airuntime-service` sees `Paused` phase, saves the S3 URI, size, sha256, and `build_descriptor` JSON (pod specifications + node GPU hardware facts) into `airuntime_snapshots` table
-
-#### Pause Flow Diagram
 
 ```mermaid
 %%{init: {"flowchart": {"nodeSpacing": 60, "rankSpacing": 90, "padding": 20}}}%%
@@ -212,6 +210,97 @@ flowchart LR
     AS -->|"16. save build_descriptor,<br/>stop compute billing"| DB
 ```
 
+#### 2. Pause for vLLM
+
+Pausing vLLM without these steps causes a `TCPStore` connection error on restore due to active distributed communication sockets. To avoid this, vLLM calls `POST /pause` and `POST /sleep` before capture to drain traffic and release kv_cache from GPU memory. Once VRAM drops below the threshold, the remaining pause and resume steps are the same as for any runtime:
+
+1. **Drain Engine:** Calls `POST /pause` to complete in-flight requests and stop new traffic.
+   ```bash
+   curl -s -X POST http://<pod-ip>:8000/pause
+   ```
+2. **Release KV Cache:** Calls `POST /sleep` to free the KV cache from GPU memory.
+   ```bash
+   curl -s -X POST http://<pod-ip>:8000/sleep
+   ```
+3. **Threshold Check:** Confirms that active GPU VRAM is below the threshold.
+4. **CUDA Lock (`--action lock`):** Runs `cuda-checkpoint --action lock` to pause CUDA execution.
+   ```bash
+   runsc --root /run/containerd/runsc/k8s.io exec <container-id> \
+     /var/lib/cuda-checkpoint/cuda-checkpoint --action lock --pid <cuda-pid>
+   ```
+5. **CUDA Checkpoint & Detach (`--action checkpoint`):** Runs `cuda-checkpoint --action checkpoint`, copying remaining GPU context into CPU RAM and safely detaching `/dev/nvidia*` device handles.
+   ```bash
+   runsc --root /run/containerd/runsc/k8s.io exec <container-id> \
+     /var/lib/cuda-checkpoint/cuda-checkpoint --action checkpoint --pid <cuda-pid>
+   ```
+6. **runsc Checkpoint:** Captures the container snapshot via `runsc checkpoint`.
+   ```bash
+   runsc --root /run/containerd/runsc/k8s.io checkpoint \
+     --image-path=/var/lib/neev-checkpoint-scratch/<snapshot-id>/checkpoint \
+     --direct \
+     --exclude-committed-zero-pages \
+     --leave-running \
+     <container-id>
+   ```
+7. **Stream to S3:** Compresses and streams the checkpoint archive to S3.
+8. **Save BuildDescriptor to Snapshot Table:** Records the S3 archive URI, size, sha256, and `build_descriptor` JSON in `airuntime_snapshots`.
+
+On resume, after the GPU is re-attached, `POST /wake_up` re-allocates the KV cache and `POST /resume` re-enables request processing:
+```bash
+curl -s -X POST http://<pod-ip>:8000/wake_up
+curl -s -X POST http://<pod-ip>:8000/resume
+```
+
+The control-plane steps are the same as in the pause flow. Only the steps on the GPU
+node change:
+
+```mermaid
+flowchart LR
+    SJ["SnapshotJob CR"] -->|"watch (pinned to node)"| AG["sandbox-sr-operator"]
+
+    subgraph Node["GPU Node"]
+        direction LR
+        AG -->|"1. POST /pause<br/>(drain in-flight requests)"| V["vLLM engine"]
+        V -->|"2. POST /sleep<br/>(free KV cache from GPU)"| TH{"3. VRAM ≤ 5 GB?"}
+        TH -->|"yes"| CU["4. cuda-checkpoint lock<br/>5. cuda-checkpoint checkpoint<br/>(detach GPU)"]
+        CU -->|"6. runsc checkpoint"| CKPT["Local checkpoint"]
+    end
+
+    TH -->|"no"| FAIL["Pause failure flow"]
+    CKPT -->|"7. zstd + multipart upload"| S3[("S3 Object Storage<br/>airuntime-snapshots bucket")]
+    S3 -->|"8. SnapshotJob Ready,<br/>build_descriptor saved"| DONE["Runtime Paused"]
+```
+
+#### 3. Pause Failure
+
+If the GPU memory is still above 5 GB at the VRAM threshold check (and, for vLLM, after the
+sleep), no checkpoint is taken and the runtime is returned to service:
+
+```mermaid
+flowchart LR
+    subgraph DP["Data Plane (DP - Regional Kubernetes Cluster)"]
+        subgraph Node["GPU Node"]
+            direction TB
+            AG["sandbox-sr-operator"] -->|"1. VRAM > 5 GB"| SKIP["No CUDA checkpoint,<br/>no runsc checkpoint"]
+            SKIP -->|"2. vLLM only:<br/>POST /wake_up, POST /resume"| POD["Runtime Pod<br/>keeps running"]
+        end
+        SJ["SnapshotJob CR<br/>Failed: gpu_memory_exceeds_threshold"]
+        AO["airuntime-operator"]
+        CR["AIRuntime CR"]
+    end
+
+    subgraph CP["Control Plane (CP)"]
+        direction TB
+        AS["airuntime-service"] -->|"7. delete snapshot record"| DB[("airuntime-service DB")]
+        AS -->|"8. show reason:<br/>cannot pause, stop to release GPU"| U["Customer"]
+    end
+
+    AG -->|"3. mark Failed"| SJ
+    SJ -->|"4. watch Failed"| AO
+    AO -->|"5. restore traffic,<br/>phase Running + PauseFailed"| CR
+    CR -->|"6. status sync"| AS
+```
+
 #### Pause Sequence Diagram
 
 ```mermaid
@@ -254,103 +343,6 @@ sequenceDiagram
         S->>K: patch AIRuntime CR (spec.paused = false)
         S->>D: mark snapshot record failed, set reason
     end
-```
-
----
-
-### vLLM Pause Flow
-
-Pausing vLLM without these steps causes a `TCPStore` connection error on restore due to active distributed communication sockets. To avoid this, vLLM calls `POST /pause` and `POST /sleep` before capture to drain traffic and release kv_cache from GPU memory. Once VRAM drops below the threshold, the remaining pause and resume steps are the same as for any runtime:
-
-1. **Drain Engine:** Calls `POST /pause` to complete in-flight requests and stop new traffic.
-   ```bash
-   curl -s -X POST http://<pod-ip>:8000/pause
-   ```
-2. **Release KV Cache:** Calls `POST /sleep` to free the KV cache from GPU memory.
-   ```bash
-   curl -s -X POST http://<pod-ip>:8000/sleep
-   ```
-3. **Threshold Check:** Confirms that active GPU VRAM is below the threshold.
-4. **CUDA Lock (`--action lock`):** Runs `cuda-checkpoint --action lock` to pause CUDA execution.
-   ```bash
-   runsc --root /run/containerd/runsc/k8s.io exec <container-id> \
-     /var/lib/cuda-checkpoint/cuda-checkpoint --action lock --pid <cuda-pid>
-   ```
-5. **CUDA Checkpoint & Detach (`--action checkpoint`):** Runs `cuda-checkpoint --action checkpoint`, copying remaining GPU context into CPU RAM and safely detaching `/dev/nvidia*` device handles.
-   ```bash
-   runsc --root /run/containerd/runsc/k8s.io exec <container-id> \
-     /var/lib/cuda-checkpoint/cuda-checkpoint --action checkpoint --pid <cuda-pid>
-   ```
-6. **runsc Checkpoint:** Captures the container snapshot via `runsc checkpoint`.
-   ```bash
-   runsc --root /run/containerd/runsc/k8s.io checkpoint \
-     --image-path=/var/lib/neev-checkpoint-scratch/<snapshot-id>/checkpoint \
-     --direct \
-     --exclude-committed-zero-pages \
-     --leave-running \
-     <container-id>
-   ```
-7. **Stream to S3:** Compresses and streams the checkpoint archive to S3.
-8. **Save BuildDescriptor to Snapshot Table:** Records the S3 archive URI, size, sha256, and `build_descriptor` JSON in `airuntime_snapshots`.
-
-On resume, after the GPU is re-attached, `POST /wake_up` re-allocates the KV cache and `POST /resume` re-enables request processing:
-```bash
-curl -s -X POST http://<pod-ip>:8000/wake_up
-curl -s -X POST http://<pod-ip>:8000/resume
-```
-
-#### vLLM Pause Flow Diagram
-
-The control-plane steps are the same as in the pause flow. Only the steps on the GPU
-node change:
-
-```mermaid
-flowchart LR
-    SJ["SnapshotJob CR"] -->|"watch (pinned to node)"| AG["sandbox-sr-operator"]
-
-    subgraph Node["GPU Node"]
-        direction LR
-        AG -->|"1. POST /pause<br/>(drain in-flight requests)"| V["vLLM engine"]
-        V -->|"2. POST /sleep<br/>(free KV cache from GPU)"| TH{"3. VRAM ≤ 5 GB?"}
-        TH -->|"yes"| CU["4. cuda-checkpoint lock<br/>5. cuda-checkpoint checkpoint<br/>(detach GPU)"]
-        CU -->|"6. runsc checkpoint"| CKPT["Local checkpoint"]
-    end
-
-    TH -->|"no"| FAIL["Pause failure flow"]
-    CKPT -->|"7. zstd + multipart upload"| S3[("S3 Object Storage<br/>airuntime-snapshots bucket")]
-    S3 -->|"8. SnapshotJob Ready,<br/>build_descriptor saved"| DONE["Runtime Paused"]
-```
-
----
-
-### Pause Failure Flow
-
-If the GPU memory is still above 5 GB after the pre-check (and, for vLLM, after the
-sleep), no checkpoint is taken and the runtime is returned to service:
-
-```mermaid
-flowchart LR
-    subgraph DP["Data Plane (DP - Regional Kubernetes Cluster)"]
-        subgraph Node["GPU Node"]
-            direction TB
-            AG["sandbox-sr-operator"] -->|"1. VRAM > 5 GB"| SKIP["No CUDA checkpoint,<br/>no runsc checkpoint"]
-            SKIP -->|"2. vLLM only:<br/>POST /wake_up, POST /resume"| POD["Runtime Pod<br/>keeps running"]
-        end
-        SJ["SnapshotJob CR<br/>Failed: gpu_memory_exceeds_threshold"]
-        AO["airuntime-operator"]
-        CR["AIRuntime CR"]
-    end
-
-    subgraph CP["Control Plane (CP)"]
-        direction TB
-        AS["airuntime-service"] -->|"7. delete snapshot record"| DB[("airuntime-service DB")]
-        AS -->|"8. show reason:<br/>cannot pause, stop to release GPU"| U["Customer"]
-    end
-
-    AG -->|"3. mark Failed"| SJ
-    SJ -->|"4. watch Failed"| AO
-    AO -->|"5. restore traffic,<br/>phase Running + PauseFailed"| CR
-    CR -->|"6. status sync"| AS
 ```
 
 ---
