@@ -68,39 +68,57 @@ The architecture is structured around three core components:
 - **Checkpoint CSI driver:** Downloads the checkpoint from S3 object storage
   and mounts it to the restored pod on the assigned node before the container starts.
 
-```mermaid
-flowchart LR
-    subgraph CP["Control Plane (CP)"]
-        direction TB
-        U["Customer"] -->|"POST /pause or /resume"| AS["airuntime-service<br/>(API, Eligibility, GPU Reservation)"]
-        AS -->|"Sets spec.paused / spec.restore"| CR["AIRuntime CR"]
+
+sequenceDiagram
+    autonumber
+    actor U as Customer (Console)
+    participant S as airuntime-service
+    participant O as airuntime-operator
+    participant A as sandbox-snapshot-agent (GPU Node)
+    participant B as Object Storage (airuntime-snapshots)
+
+    U->>S: POST .../airuntimes/{id}/pause
+    S->>S: Validate request
+    S->>S: Running → Pausing
+    S->>S: Create snapshot record
+    S->>O: Set spec.paused = true
+    S-->>U: 202 Accepted (Pausing)
+
+    O->>O: Set serving condition = false
+    Note over O: Pod is removed from Service endpoints
+    O->>A: Create SnapshotJob
+
+    A->>A: Pre-check available memory, GPU VRAM and scratch disk
+
+    alt GPU VRAM ≤ Configured Threshold
+        Note over A: Standard Checkpoint Flow
+        A->>A: Freeze container
+        A->>A: Run gVisor checkpoint with CUDA checkpoint
+        A->>A: Compress checkpoint data
+        A->>B: Multipart upload + SHA-256
+        B-->>A: Upload confirmation
+        A->>O: SnapshotJob Ready (location, size, SHA-256, GPU facts)
+        O->>O: Delete pod and release GPU claim
+        O->>O: Set phase = Paused
+        O->>S: Sync status (Paused)
+        S->>S: Save checkpoint metadata
+        S->>S: Release GPU reservation
+        S->>S: Send PAUSE event to billing
+        S->>S: Record audit event
+
+    else GPU VRAM > Configured Threshold
+        Note over A: Skip CUDA checkpointing
+        A->>O: SnapshotJob Failed (gpu_memory_exceeds_threshold)
+        O->>O: Restore serving condition
+        O->>O: Keep workload running
+        O->>S: Sync status (Running + PauseFailed)
+        S->>S: Delete failed snapshot record
+        S->>S: Retain GPU reservation
+        S->>S: Record pause failure in audit
+        S-->>U: Pause failed: Active GPU VRAM exceeds threshold
+        Note over U,S: Workload remains running. Customer must stop the workload to release compute resources.
     end
 
-    subgraph DP["Data Plane (DP - Regional Kubernetes Cluster)"]
-        AO["airuntime-operator<br/>(AIRuntime Reconciler)"]
-
-        subgraph SourceNode["Source GPU Node (Pause)"]
-        direction TB
-            SJ["SnapshotJob CR"] -->|"Reconciles"| AG["sandbox-sr-operator<br/>(DaemonSet)"]
-            AG -->|"1. VRAM Threshold Check & Detach"| P1["Source Pod"]
-            P1 -->|"2. runsc checkpoint<br/>(Capture CPU state & RAM)"| CKPT["Local Checkpoint"]
-        end
-
-        subgraph TargetNode["Target GPU Node (Resume)"]
-            direction TB
-            CSI["Checkpoint CSI Driver<br/>(DaemonSet Plugin)"] -->|"Mounts volume before start"| P2["Restored Pod<br/>(runsc restore)"]
-        end
-
-        AO -->|"Creates SnapshotJob CR"| SJ
-        AO -->|"Schedules pod with CSI volume"| P2
-    end
-
-    S3[("S3 Object Storage<br/>airuntime-snapshots bucket")]
-
-    CR -->|"Watches CR"| AO
-    CKPT -->|"3. Streams checkpoint"| S3
-    S3 -.->|"Downloads checkpoint when scheduled"| CSI
-```
 
 ### Eligibility and Pre-requisites
 
