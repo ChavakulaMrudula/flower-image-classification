@@ -1,4 +1,4 @@
-# RFC: AIRuntime GPU Pause and Resume
+# RFC: AIRuntime GPU Pause and Resume (v1: Standard Flow)
 
 ## Problem Statement
 
@@ -24,7 +24,7 @@ from where it left off in just a few seconds without reloading models from scrat
   users are charged only for the snapshot storage.
 - A paused runtime can resume on any available GPU card of the same model and driver
   version within the same region, without requiring the same GPU card it was paused on.
-- In Phase 1, the maximum active GPU memory threshold is set to **5 GB**. With current S3 upload speeds of ~40 MB/s (~2.4 GB/min), a 5 GB snapshot uploads within ~2 minutes. Workloads exceeding 5 GB active VRAM are rejected for pause (`gpu_memory_exceeds_threshold`) to avoid lengthy 14+ minute uploads, leaving the runtime safely running and advising the user to explicitly stop if they wish to release compute.
+- For v1, active GPU memory is capped at a **5 GB threshold** (uploading in ~2 minutes at ~40 MB/s). Workloads exceeding 5 GB active VRAM cannot be paused (`gpu_memory_exceeds_threshold`); they remain running safely, and users are guided to stop the runtime if they wish to release compute.
 - Once resumed, the saved snapshot is deleted and the workload continues running.
 
 ## Non-Goals
@@ -32,9 +32,10 @@ from where it left off in just a few seconds without reloading models from scrat
 - Resuming a paused runtime into a different workload or template. A snapshot can
   be restored only into the same runtime, with the same template, that it was taken from.
 - Resuming on a different GPU model or driver version, or in a different region.
-- Resuming automatically when traffic arrives at a paused runtime.
-- Orchestrating application-layer framework endpoints or internal distributed states
-  inside the node-level infrastructure agent.
+- **Workload Cloning:** Creating a clone of a running workload while keeping the original
+  workload running is not supported.
+- **Snapshot Versioning:** Only one snapshot is maintained per runtime. The snapshot is
+  deleted after a successful restore. Multiple snapshots and rollback are not supported.
 
 ## Design
 
@@ -51,7 +52,7 @@ The architecture is structured around three core components:
   `SnapshotJob` is a Kubernetes Custom Resource (`snapshotjobs.sandbox.neevcloud.com`).
   It is watched and executed on the GPU node by the `sandbox-sr-operator` (running as
   the `sandbox-snapshot-agent` DaemonSet). On pause, its reconciler checks GPU VRAM against
-  the Phase 1 threshold, suspends GPU processes with `cuda-checkpoint`, takes the container
+  the v1 threshold, suspends GPU processes with `cuda-checkpoint`, takes the container
   checkpoint via `runsc`, uploads the archive to S3 object storage, and rolls back if any step fails.
   On resume, it restores the GPU state onto the newly allocated card.
 - **BuildDescriptor:** A metadata document that records the exact container configuration and hardware environment of the snapshot. It is created in two steps during pause:
@@ -63,36 +64,51 @@ The architecture is structured around three core components:
   and mounts it to the restored pod on the assigned node before the container starts.
 
 ```mermaid
-flowchart LR
+flowchart TB
     subgraph CP["Control Plane (CP)"]
-        direction TB
+        direction LR
         U["Customer"] -->|"POST /pause or /resume"| AS["airuntime-service<br/>(API, Eligibility, GPU Reservation)"]
-        AS -->|"Sets spec.paused / spec.restore"| CR["AIRuntime CR"]
     end
 
     subgraph DP["Data Plane (DP - Regional Kubernetes Cluster)"]
+        direction TB
+
+        K8sAPI["Kubernetes API Server<br/>(kube-apiserver)"]
+        CR["AIRuntime CR<br/>(spec.paused / spec.restore)"]
+        SJ["SnapshotJob CR<br/>(Execution Specs & Status)"]
+
+        K8sAPI --- CR
+        K8sAPI --- SJ
+
         AO["airuntime-operator<br/>(AIRuntime Reconciler)"]
 
         subgraph SourceNode["Source GPU Node (Pause)"]
-        direction TB
-            SJ["SnapshotJob CR"] -->|"Reconciles"| AG["sandbox-sr-operator<br/>(DaemonSet)"]
-            AG -->|"1. VRAM Threshold Check & Detach"| P1["Source Pod"]
-            P1 -->|"2. runsc checkpoint<br/>(Capture CPU state & RAM)"| CKPT["Local Checkpoint"]
+            direction TB
+            AG["sandbox-sr-operator<br/>(DaemonSet)"]
+            P1["Source Pod"]
+            CKPT["Local Checkpoint"]
+            AG -->|"1. VRAM Threshold Check & Detach"| P1
+            P1 -->|"2. runsc checkpoint"| CKPT
         end
 
         subgraph TargetNode["Target GPU Node (Resume)"]
             direction TB
-            CSI["Checkpoint CSI Driver<br/>(DaemonSet Plugin)"] -->|"Mounts volume before start"| P2["Restored Pod<br/>(runsc restore)"]
+            CSI["Checkpoint CSI Driver<br/>(DaemonSet Plugin)"]
+            P2["Restored Pod<br/>(runsc restore)"]
+            CSI -->|"Mounts volume before start"| P2
         end
-
-        AO -->|"Creates SnapshotJob CR"| SJ
-        AO -->|"Schedules pod with CSI volume"| P2
     end
 
     S3[("S3 Object Storage<br/>airuntime-snapshots bucket")]
 
-    CR -->|"Watches CR"| AO
-    CKPT -->|"3. Streams checkpoint"| S3
+    %% Interactions across Control Plane, API Server, Operator, and Agent
+    AS -->|"1. Injects spec.paused / spec.restore"| K8sAPI
+    K8sAPI -->|"2. Watches AIRuntime CR"| AO
+    AO -->|"3. Creates SnapshotJob CR"| K8sAPI
+    K8sAPI -->|"4. Watches & reconciles SnapshotJob"| AG
+    CKPT -->|"5. Streams checkpoint"| S3
+    AG -.->|"6. Updates status: Ready"| K8sAPI
+    AO -->|"Schedules pod with CSI volume"| P2
     S3 -.->|"Downloads checkpoint when scheduled"| CSI
 ```
 
@@ -178,7 +194,7 @@ The node agent (`sandbox-sr-operator`) pauses and resumes GPU containers using `
    - **If VRAM > 5 GB (`vramThresholdMB: 5120`):**
      - Skips the CUDA checkpoint and marks the `SnapshotJob` as `Failed` with reason `gpu_memory_exceeds_threshold`.
      - Cancels the pause and keeps the container running to protect active workload state.
-     - Returns `400 gpu_memory_exceeds_threshold` to the user, explaining that pause in Phase 1 is capped at 5 GB (uploading in ~2 minutes at ~40 MB/s) and advising them to use `Stop` if they want to release the GPU.
+     - Returns `400 gpu_memory_exceeds_threshold` to the user, explaining that pause in v1 is capped at 5 GB (uploading in ~2 minutes at ~40 MB/s) and advising them to use `Stop` if they want to release the GPU.
    - **If VRAM ≤ 5 GB:**
      - The operator continues with step 2.
 2. **Freeze Container:**
@@ -239,7 +255,7 @@ Pause and resume are exposed as two standard endpoints on an AIRuntime:
 
 | Method | Endpoint | Description |
 |---|---|---|
-| `POST` | `/api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes/{airuntime_id}/pause` | Pauses the runtime. If active GPU memory exceeds the Phase 1 threshold, pause is rejected with `400 gpu_memory_exceeds_threshold`, acknowledging to the user that pause cannot proceed and leaving the runtime running safely. |
+| `POST` | `/api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes/{airuntime_id}/pause` | Pauses the runtime. If active GPU memory exceeds the v1 threshold, pause is rejected with `400 gpu_memory_exceeds_threshold`, acknowledging to the user that pause cannot proceed and leaving the runtime running safely. |
 | `POST` | `/api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes/{airuntime_id}/resume` | Restores the runtime on a matching GPU and continues execution from the saved snapshot. |
 
 ---
@@ -298,7 +314,7 @@ Billing follows strict event ordering:
 
 ### Trade-offs
 
-- **Strict 5 GB VRAM Threshold (Phase 1):** Workloads with active VRAM > 5 GB cannot be paused in Phase 1. With current upload speeds of ~40 MB/s (~2.4 GB/min), capping snapshots at 5 GB ensures upload times complete within ~2 minutes. Pause is rejected for larger VRAM states to avoid 14+ minute hold times, and users are advised to stop if they wish to release compute.
+- **Strict 5 GB VRAM Threshold (v1):** Workloads with active VRAM > 5 GB cannot be paused in v1. With current upload speeds of ~40 MB/s (~2.4 GB/min), capping snapshots at 5 GB ensures upload times complete within ~2 minutes. Workloads exceeding 5 GB are rejected for pause, and users are advised to stop if they wish to release compute.
 - **Standard Flow Consistency:** Eliminating framework-specific hooks ensures a simple, robust infrastructure layer, at the expense of requiring distributed inference engines to be quiesced or cold-started.
 - **Streaming Checkpoints to S3:** Allows resuming on any matching GPU in the region, but requires network transfer on every resume.
 
@@ -306,6 +322,7 @@ Billing follows strict event ordering:
 
 ### Open Questions
 
+- **Traffic-Driven Auto-Resume (Scale-from-Zero):** Should the platform support buffering incoming HTTP requests at the ingress gateway and automatically triggering runtime resume when traffic hits a paused service, or should resume remain strictly an explicit API/console action?
 - **Resume Queueing:** If all matching GPUs are currently allocated during resume, should the request be queued automatically or rejected with `400 insufficient_resources`?
 - **Snapshot Retention Policy:** What is the maximum duration a paused snapshot is retained before being flagged for deletion?
 
@@ -376,6 +393,6 @@ Billing follows strict event ordering:
 
 | Rejected Approach | Overview | Why It Was Rejected |
 |---|---|---|
-| **Full Memory + CUDA Checkpoint (`runsc` + `cuda-checkpoint`)** | Running `cuda-checkpoint` and `runsc checkpoint` on active GPU workloads to capture CPU memory and full GPU VRAM without offloading. | - With real models, capturing full VRAM produces massive snapshots (19 GB+).<br/>- At current ~40 MB/s upload speeds, uploading 19 GB takes 14+ minutes, creating an impractical pause delay. Capped at 5 GB threshold for Phase 1. |
+| **Full Memory + CUDA Checkpoint (`runsc` + `cuda-checkpoint`)** | Running `cuda-checkpoint` and `runsc checkpoint` on active GPU workloads to capture CPU memory and full GPU VRAM without offloading. | - With real models, capturing full VRAM produces massive snapshots (19 GB+).<br/>- At current ~40 MB/s upload speeds, uploading 19 GB takes 14+ minutes, creating an impractical pause delay. Capped at 5 GB threshold for v1. |
 | **External KV Cache Offload (LMCache / Redis)** | Offloading KV cache to an external regional Redis cluster. | - Requires managing external Redis clusters across all cloud regions; reserved for `aimodel` serving-level cache sharing. |
 | **Node-Local Storage with Same-Node Restore** | Storing model weights and snapshot files exclusively on the worker node's local NVMe scratch disk, aiming for fast local restore without network downloads. | - **Strict Node Pinning:** The workload is locked to that specific worker node. If that node's GPU is occupied by another customer when resuming, the runtime is blocked and cannot resume.<br/>- **Data Loss on Node Reboot:** Local scratch disk is ephemeral. If the node reboots, terminates, or undergoes maintenance, all cached files are wiped and permanently lost.<br/>- **Local Disk Exhaustion:** Storing multiple 15 GB+ model files on worker nodes quickly exhausts local NVMe disk space, triggering Kubernetes disk-pressure evictions. |
