@@ -452,18 +452,11 @@ When a user triggers Resume (`POST .../airuntimes/{id}/resume`), the runtime is 
            restoreId: <snapshot_id>
    ```
    `airuntime-operator` submits this restore pod to the **Kubernetes API Server**.
-5. **Node Targeting (`airuntime-reconciler`):**
-   `airuntime-reconciler` takes the restore pod request from the Kubernetes API Server and targets/schedules the pod onto the designated GPU worker node.
+5. `airuntime-reconciler` takes the restore pod request from the Kubernetes API Server and targets/schedules the pod onto the designated GPU worker node.
 6. **CSI Checkpoint Download (Before Container Creation):**
    Before calling `runsc` to create the container, the Checkpoint CSI driver (`checkpoint.csi.neev.io`) on the target GPU node downloads the snapshot from S3 onto the node's host path (`<scratch-root>/<snapshot_id>/checkpoint/`) and verifies its sha256 checksum.
 7. **runsc Restore (Container Startup):**
-   With the checkpoint downloaded on the host path, `runsc restore` starts the container directly from the downloaded checkpoint files. containerd's runsc shim runs it because the pod carries the restore annotation; it is equivalent to:
-   ```bash
-   runsc --root /run/containerd/runsc/k8s.io restore \
-     --image-path=<scratch-root>/<snapshot_id>/checkpoint \
-     --direct \
-     <container-id>
-   ```
+   The container is restored from the mounted checkpoint directory.
 8. **CUDA Re-attachment (`sandbox-sr-operator`):**
    `sandbox-sr-operator` invokes `cuda-checkpoint --action restore` (re-attaches the physical GPU and copies GPU memory from CPU RAM back to the GPU) and `cuda-checkpoint --action unlock` (unfreezes execution threads), for each CUDA process in the container:
    ```bash
@@ -482,15 +475,6 @@ When a user triggers Resume (`POST .../airuntimes/{id}/resume`), the runtime is 
    curl -s -X POST http://<pod-ip>:8000/wake_up
    curl -s -X POST http://<pod-ip>:8000/resume
    ```
-10. **Health Check, Return to Service & Cleanup:**
-    - The container's readiness probe returns HTTP 200 OK.
-    - `airuntime-operator` marks the pod Ready, restores serving endpoints, and updates `AIRuntime` phase to `Running` in the API server.
-    - `airuntime-service` updates status to `Running`, emits `RESUME` to billing, deletes the snapshot archive from S3, and deletes the snapshot record from the database.
-11. **If the Resume Fails:**
-    A resume fails when the checkpoint download or sha256 check fails, `runsc restore` or the CUDA re-attachment fails, or the pod does not pass its health check within the resume timeout.
-    - `airuntime-operator` deletes the restore pod, releases the GPU claim, and updates phase back to `Paused` with a `ResumeFailed` condition.
-    - `airuntime-service` sees `Paused` with `ResumeFailed`. It releases the GPU reservation in `inventory-service`, and **keeps the snapshot** in S3 and its record in the database. The record stays `ready` and its `failure_reason` is set to `resume_failed`; `GET .../airuntimes/{id}` shows it as the runtime's `reason`, explaining that the resume did not complete and can be retried.
-    - Compute billing is not resumed, and the customer sees status `Paused` with this `reason` on `GET .../airuntimes/{id}`. The snapshot is deleted only after a resume succeeds, so a failed resume never loses the runtime's state.
 
 #### Resume Flow Diagram
 
