@@ -123,9 +123,11 @@ When a user triggers Pause (`POST .../airuntimes/{id}/pause`), the runtime is pa
 4. **Node Pre-checks & VRAM Threshold Check:**
    `sandbox-sr-operator` (`sandbox-snapshot-agent`) watches the API server, claims the `SnapshotJob` on its worker node, and inspects the container:
    - **If active VRAM > 5 GB (`vramThresholdMB: 5120`):**
-     - Skips the CUDA checkpoint and marks `SnapshotJob` as `Failed` with reason `gpu_memory_exceeds_threshold`.
-     - `airuntime-operator` unpauses the pod, restores traffic, and updates phase to `Running` with a `PauseFailed` condition.
-     - `airuntime-service` deletes the pending snapshot record and returns `400 gpu_memory_exceeds_threshold`,keeping the container running safely and advising the user to explicitly stop if they wish to stop the compute.
+     - Skips the CUDA checkpoint and the `runsc` checkpoint, and marks `SnapshotJob` as `Failed` with reason `gpu_memory_exceeds_threshold`. The container was never frozen, so nothing needs to be unfrozen. For vLLM, the engine is woken again (`POST /wake_up`, then `POST /resume`).
+     - `airuntime-operator` sees `Failed`, restores traffic to the pod, and updates phase to `Running` with a `PauseFailed` condition. The pod and GPU are never released, so the runtime keeps running on the same GPU. It then deletes the failed `SnapshotJob`.
+     - `airuntime-service` sees `Running` with `PauseFailed`. It marks the pending snapshot record `failed` with the reason `gpu_memory_exceeds_threshold` (no S3 object exists for it), and keeps it for audit and support. It sets the runtime's `reason` to explain that the pause was refused because active GPU memory is above 5 GB, and that the user can stop the runtime to release the GPU. Compute billing is unchanged.
+     - The customer already received `202` when the pause started, so the refusal is shown on `GET .../airuntimes/{id}` (status `Running` with this `reason`), not as a `400` on the pause request.
+     - Each pause attempt has its own snapshot ID, and its `SnapshotJob` is named after it (`sj-<snapshot_id>`), so a failed attempt can never be mistaken for a later attempt's `Ready`.
    - **If active VRAM ≤ 5 GB:**
      - The operator continues with container capture.
 5. **Lock CUDA Execution (`cuda-checkpoint --action lock`):**
@@ -288,6 +290,11 @@ When a user triggers Resume (`POST .../airuntimes/{id}/resume`), the runtime is 
     - The container's readiness probe returns HTTP 200 OK.
     - `airuntime-operator` marks the pod Ready, restores serving endpoints, and updates `AIRuntime` phase to `Running` in the API server.
     - `airuntime-service` updates status to `Running`, emits `RESUME` to billing, deletes the snapshot archive from S3, and deletes the snapshot record from the database.
+11. **If the Resume Fails:**
+    A resume fails when the checkpoint download or sha256 check fails, `runsc restore` or the CUDA re-attachment fails, or the pod does not pass its health check within the resume timeout.
+    - `airuntime-operator` deletes the restore pod, releases the GPU claim, and updates phase back to `Paused` with a `ResumeFailed` condition.
+    - `airuntime-service` sees `Paused` with `ResumeFailed`. It releases the GPU reservation in `inventory-service`, and **keeps the snapshot** in S3 and its record in the database, recording the failure reason on the record. It sets the runtime's `reason` to explain that the resume did not complete and can be retried.
+    - Compute billing is not resumed, and the customer sees status `Paused` with this `reason` on `GET .../airuntimes/{id}`. The snapshot is deleted only after a resume succeeds, so a failed resume never loses the runtime's state.
 
 #### Resume Flow Diagram
 
