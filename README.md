@@ -246,20 +246,58 @@ Pausing vLLM without these steps causes a `TCPStore` connection error on restore
 8. **Save BuildDescriptor to Snapshot Table:** Records the S3 archive URI, size, sha256, and `build_descriptor` JSON in `airuntime_snapshots`.
 
 ```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 60, "rankSpacing": 90, "padding": 20}}}%%
 flowchart LR
-    SJ["SnapshotJob CR"] -->|"watch (pinned to node)"| AG["sandbox-sr-operator"]
+    U["Customer"]
 
-    subgraph Node["GPU Node"]
-        direction LR
-        AG -->|"1. POST /pause<br/>(drain in-flight requests)"| V["vLLM engine"]
-        V -->|"2. POST /sleep<br/>(free KV cache from GPU)"| TH{"3. VRAM ≤ 5 GB?"}
-        TH -->|"yes"| CU["4. cuda-checkpoint lock<br/>5. cuda-checkpoint checkpoint<br/>(detach GPU)"]
-        CU -->|"6. runsc checkpoint"| CKPT["Local checkpoint"]
+    subgraph CP["Control Plane (CP)"]
+        direction TB
+        AS["airuntime-service"]
+        DB[("airuntime-service DB")]
     end
 
-    TH -->|"no"| FAIL["Pause failure flow"]
-    CKPT -->|"7. zstd + multipart upload"| S3[("S3 Object Storage<br/>airuntime-snapshots bucket")]
-    S3 -->|"8. SnapshotJob Ready,<br/>build_descriptor saved"| DONE["Runtime Paused"]
+    subgraph DP["Data Plane (DP - Regional Kubernetes Cluster)"]
+        direction LR
+        subgraph API["Kubernetes API server"]
+            direction TB
+            CR["AIRuntime CR"]
+            SJ["SnapshotJob CR"]
+        end
+
+        AO["airuntime-operator"]
+
+        subgraph Node["GPU Node"]
+            direction TB
+            AG["sandbox-sr-operator"]
+            V1["vLLM POST /pause<br/>(drain in-flight requests)"]
+            V2["vLLM POST /sleep<br/>(free KV cache from GPU)"]
+            C9["VRAM check (≤ 5 GB)"]
+            C10["cuda-checkpoint lock"]
+            C11["cuda-checkpoint checkpoint<br/>(GPU memory → CPU RAM)"]
+            C12["runsc checkpoint<br/>(to node disk)"]
+            AG -->|"7"| V1
+            V1 -->|"8"| V2
+            V2 -->|"9"| C9
+            C9 -->|"10"| C10
+            C10 -->|"11"| C11
+            C11 -->|"12"| C12
+        end
+    end
+
+    S3[("S3 Object Storage<br/>airuntime-snapshots bucket")]
+
+    U -->|"1. POST /pause"| AS
+    AS -->|"2. validate Running,<br/>create snapshot record,<br/>phase Pausing"| DB
+    AS -->|"3. patch spec.paused = true<br/>(returns 202 Pausing)"| CR
+    CR -->|"4. operator watches,<br/>sees spec.paused"| AO
+    AO -->|"5. create SnapshotJob<br/>(stored in API server)"| SJ
+    SJ -->|"6. agent watches,<br/>claims job for its node"| AG
+    C12 -->|"13. zstd + multipart upload"| S3
+    AG -->|"14. update SnapshotJob Ready<br/>(URI, size, sha256, GPU facts)"| SJ
+    SJ -->|"15. operator sees Ready"| AO
+    AO -->|"16. delete pod + GPU claim,<br/>phase Paused"| CR
+    CR -->|"17. status sync: Paused"| AS
+    AS -->|"18. save build_descriptor,<br/>stop compute billing"| DB
 ```
 
 #### 3. Pause Failure
