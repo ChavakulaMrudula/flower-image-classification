@@ -162,7 +162,7 @@ sequenceDiagram
         O->>O: restore serving condition, unpause pod
         O->>S: status sync sees Running + PauseFailed
         S->>S: delete snapshot record
-        S-->>U: Alert: Active VRAM exceeds threshold (cannot pause; stop to release compute)
+        S-->>U: Alert: Active VRAM exceeds threshold - cannot pause, stop to release compute
     end
 ```
 
