@@ -651,6 +651,31 @@ The API accepts the pause request and returns the full AIRuntime, the same respo
 | `404` | `not_found` | The specified AIRuntime does not exist in the requested project. |
 | `500` | `internal_server_error` | An unexpected error occurred while processing the request. |
 
+**GPU Memory Threshold (`gpu_memory_exceeds_threshold`)**
+
+The pause request returns `202 Pausing` first; the active GPU memory is checked afterwards on the GPU node. If it is above 5 GB, the pause fails and the error is recorded as follows:
+
+1. `sandbox-sr-operator` marks the `SnapshotJob` `Failed` with reason `gpu_memory_exceeds_threshold`.
+2. `airuntime-operator` sets the AIRuntime phase back to `Running`.
+3. `airuntime-service` updates the snapshot record created for this pause in `airuntime_snapshots`:
+
+   | Column | Value |
+   |---|---|
+   | `status` | `failed` |
+   | `failure_reason` | `gpu_memory_exceeds_threshold` |
+
+4. On `GET .../airuntimes/{airuntime_id}`, `airuntime-service` reads the latest snapshot record and returns its `failure_reason` as the runtime's `reason`:
+
+```json
+{
+  "id": "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
+  "name": "my-vllm-runtime",
+  "status": "Running",
+  "reason": "Active GPU memory is above the 5 GB pause limit, so the runtime was not paused. Stop the runtime to release the GPU.",
+  ...
+}
+```
+
 ## 2. Resume AIRuntime
 
 Initiates the resume operation for a paused AIRuntime.
