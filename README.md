@@ -415,7 +415,11 @@ When a user triggers Resume (`POST .../airuntimes/{id}/resume`), the runtime is 
 2. **Compatibility Check & GPU Reservation:**
    `airuntime-service` compares the snapshot's `build_descriptor` with regional inventory to ensure an identical GPU card (matching GPU model, NVIDIA driver version, and `runsc` build) is available. It reserves the matching GPU on the target node via `inventory-service` and transitions runtime phase to `Resuming`.
 3. **Spec Patch via Kubernetes API Server (`airuntime-service`):**
-   `airuntime-service` patches the `AIRuntime` Custom Resource (CR) in the **Kubernetes API Server**, setting `spec.paused = false`, `spec.restore = true`, target node placement, and snapshot metadata (object URI, sha256 checksum, and snapshot ID), returning `202 Resuming` to the customer.
+   `airuntime-service` patches the runtime's `AIRuntime` CR, which is stored in the **Kubernetes API Server** of the region's data-plane cluster. The patch sets:
+   - `spec.paused = false`;
+   - `spec.restore`: the target node and GPU reservation, and the snapshot details (snapshot ID, object storage URI and sha256 checksum).
+
+   The updated CR is saved in the Kubernetes API Server, where `airuntime-operator` watches it. `airuntime-service` then returns `202 Resuming` to the customer.
 4. **Pod Creation & Resource/Gate Attachment (`airuntime-operator`):**
    `airuntime-operator` watches the `AIRuntime` CR from the API server. Upon seeing `spec.restore = true`, it builds the restore pod, attaches the GPU resource claim, adds the gVisor restore annotation (`dev.gvisor.internal.restore.host-image-path`), and injects the Checkpoint CSI gate volume (`ckpt-gate`):
    ```yaml
