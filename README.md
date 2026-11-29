@@ -479,37 +479,56 @@ When a user triggers Resume (`POST .../airuntimes/{id}/resume`), the runtime is 
 #### Resume Flow Diagram
 
 ```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 60, "rankSpacing": 90, "padding": 20}}}%%
 flowchart LR
+    U["Customer"]
+
     subgraph CP["Control Plane (CP)"]
         direction TB
-        U["Customer"] -->|"1. POST /resume"| AS["airuntime-service<br/>validate Paused,<br/>check build_descriptor"]
-        AS -->|"2. reserve matching GPU"| INV["inventory-service"]
-        AS -->|"3. phase Resuming"| DB[("airuntime-service DB")]
+        AS["airuntime-service"]
+        DB[("airuntime-service DB")]
+        INV["inventory-service"]
     end
 
     subgraph DP["Data Plane (DP - Regional Kubernetes Cluster)"]
-        CR["AIRuntime CR<br/>(Kubernetes API server)"]
+        direction LR
+        subgraph API["Kubernetes API server"]
+            direction TB
+            CR["AIRuntime CR"]
+            RP["Restore pod"]
+        end
+
         AO["airuntime-operator"]
-        RC["airuntime-reconciler"]
 
         subgraph Node["Target GPU Node"]
             direction TB
-            CSI["Checkpoint CSI Driver"] -->|"9. checkpoint on host path"| RP["runsc restore<br/>(start container)"]
-            RP -->|"10. cuda-checkpoint<br/>restore + unlock"| AG["sandbox-sr-operator<br/>GPU re-attached"]
-            AG -->|"11. health check 200"| READY["Pod Ready"]
+            CSI["Checkpoint CSI driver"]
+            R9["Download checkpoint,<br/>verify sha256, mount"]
+            R10["runsc restore<br/>(from mounted checkpoint)"]
+            R11["cuda-checkpoint restore + unlock<br/>(CPU RAM → GPU memory)"]
+            R12["Health check 200"]
+            CSI -->|"9"| R9
+            R9 -->|"10"| R10
+            R10 -->|"11"| R11
+            R11 -->|"12"| R12
         end
     end
 
     S3[("S3 Object Storage<br/>airuntime-snapshots bucket")]
 
-    AS -->|"4. patch spec.paused = false,<br/>spec.restore (snapshot ID, URI, sha256)"| CR
-    CR -->|"5. watch"| AO
-    AO -->|"6. restore pod: GPU claim,<br/>restore annotation, CSI gate"| RC
-    RC -->|"7. schedule onto target node"| CSI
-    S3 -->|"8. download + verify sha256"| CSI
-    READY -->|"12. serving endpoints,<br/>phase Running"| CR
-    CR -->|"13. status sync: Running"| AS
-    AS -->|"14. resume billing,<br/>delete snapshot (S3 + record)"| DB
+    U -->|"1. POST /resume"| AS
+    AS -->|"2. validate Paused,<br/>load snapshot record"| DB
+    AS -->|"3. check build_descriptor,<br/>reserve matching GPU"| INV
+    AS -->|"4. patch spec.paused = false,<br/>spec.restore (snapshot ID, URI, sha256)<br/>(returns 202 Resuming)"| CR
+    CR -->|"5. operator watches,<br/>sees spec.restore"| AO
+    AO -->|"6. create restore pod<br/>(GPU claim, restore annotation,<br/>CSI volume)"| RP
+    RP -->|"7. scheduled to<br/>target GPU node"| CSI
+    S3 -->|"8. checkpoint download"| CSI
+    R12 -->|"13. pod Ready"| AO
+    AO -->|"14. restore serving endpoints,<br/>phase Running"| CR
+    CR -->|"15. status sync: Running"| AS
+    AS -->|"16. resume compute billing,<br/>delete snapshot record"| DB
+    AS -->|"16. delete snapshot"| S3
 ```
 
 ---
@@ -520,17 +539,60 @@ The control-plane steps and the checkpoint download are the same as in the resum
 After the GPU is re-attached, the engine is woken before the pod returns to service:
 
 ```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 60, "rankSpacing": 90, "padding": 20}}}%%
 flowchart LR
-    CSI["Checkpoint CSI Driver<br/>(checkpoint from S3)"] --> RP
+    U["Customer"]
 
-    subgraph Node["Target GPU Node"]
-        direction LR
-        RP["1. runsc restore<br/>(start container)"] -->|"2. cuda-checkpoint<br/>restore + unlock"| V["vLLM engine<br/>(asleep)"]
-        V -->|"3. POST /wake_up<br/>(re-allocate KV cache)"| W["vLLM engine<br/>(awake)"]
-        W -->|"4. POST /resume<br/>(accept requests)"| H{"5. health check 200?"}
+    subgraph CP["Control Plane (CP)"]
+        direction TB
+        AS["airuntime-service"]
+        DB[("airuntime-service DB")]
+        INV["inventory-service"]
     end
 
-    H -->|"yes"| RUN["6. serving endpoints restored,<br/>phase Running"]
+    subgraph DP["Data Plane (DP - Regional Kubernetes Cluster)"]
+        direction LR
+        subgraph API["Kubernetes API server"]
+            direction TB
+            CR["AIRuntime CR"]
+            RP["Restore pod"]
+        end
+
+        AO["airuntime-operator"]
+
+        subgraph Node["Target GPU Node"]
+            direction TB
+            CSI["Checkpoint CSI driver"]
+            R9["Download checkpoint,<br/>verify sha256, mount"]
+            R10["runsc restore<br/>(from mounted checkpoint)"]
+            R11["cuda-checkpoint restore + unlock<br/>(CPU RAM → GPU memory)"]
+            R12["vLLM POST /wake_up<br/>(re-allocate KV cache)"]
+            R13["vLLM POST /resume<br/>(accept requests)"]
+            R14["Health check 200"]
+            CSI -->|"9"| R9
+            R9 -->|"10"| R10
+            R10 -->|"11"| R11
+            R11 -->|"12"| R12
+            R12 -->|"13"| R13
+            R13 -->|"14"| R14
+        end
+    end
+
+    S3[("S3 Object Storage<br/>airuntime-snapshots bucket")]
+
+    U -->|"1. POST /resume"| AS
+    AS -->|"2. validate Paused,<br/>load snapshot record"| DB
+    AS -->|"3. check build_descriptor,<br/>reserve matching GPU"| INV
+    AS -->|"4. patch spec.paused = false,<br/>spec.restore (snapshot ID, URI, sha256)<br/>(returns 202 Resuming)"| CR
+    CR -->|"5. operator watches,<br/>sees spec.restore"| AO
+    AO -->|"6. create restore pod<br/>(GPU claim, restore annotation,<br/>CSI volume)"| RP
+    RP -->|"7. scheduled to<br/>target GPU node"| CSI
+    S3 -->|"8. checkpoint download"| CSI
+    R14 -->|"15. pod Ready"| AO
+    AO -->|"16. restore serving endpoints,<br/>phase Running"| CR
+    CR -->|"17. status sync: Running"| AS
+    AS -->|"18. resume compute billing,<br/>delete snapshot record"| DB
+    AS -->|"18. delete snapshot"| S3
 ```
 
 ---
