@@ -64,52 +64,52 @@ The architecture is structured around three core components:
   and mounts it to the restored pod on the assigned node before the container starts.
 
 ```mermaid
-flowchart TB
+flowchart LR
     subgraph CP["Control Plane (CP)"]
-        direction LR
+        direction TB
         U["Customer"] -->|"POST /pause or /resume"| AS["airuntime-service<br/>(API, Eligibility, GPU Reservation)"]
     end
 
     subgraph DP["Data Plane (DP - Regional Kubernetes Cluster)"]
         direction TB
 
-        K8sAPI["Kubernetes API Server<br/>(kube-apiserver)"]
-        CR["AIRuntime CR<br/>(spec.paused / spec.restore)"]
-        SJ["SnapshotJob CR<br/>(Execution Specs & Status)"]
-
-        K8sAPI --- CR
-        K8sAPI --- SJ
+        subgraph K8S["Kubernetes Control Plane"]
+            direction TB
+            KAPI["Kube-API Server<br/>(Hosts AIRuntime CR & SnapshotJob CR)"]
+        end
 
         AO["airuntime-operator<br/>(AIRuntime Reconciler)"]
 
-        subgraph SourceNode["Source GPU Node (Pause)"]
-            direction TB
-            AG["sandbox-sr-operator<br/>(DaemonSet)"]
-            P1["Source Pod"]
-            CKPT["Local Checkpoint"]
-            AG -->|"1. VRAM Threshold Check & Detach"| P1
-            P1 -->|"2. runsc checkpoint"| CKPT
-        end
+        subgraph WorkerNodes["GPU Worker Nodes"]
+            direction LR
 
-        subgraph TargetNode["Target GPU Node (Resume)"]
-            direction TB
-            CSI["Checkpoint CSI Driver<br/>(DaemonSet Plugin)"]
-            P2["Restored Pod<br/>(runsc restore)"]
-            CSI -->|"Mounts volume before start"| P2
+            subgraph SourceNode["Source GPU Node (Pause)"]
+                direction TB
+                AG["sandbox-sr-operator<br/>(DaemonSet)"]
+                P1["Source Pod"]
+                CKPT["Local Checkpoint"]
+                AG -->|"1. VRAM Check & Detach"| P1
+                P1 -->|"2. runsc checkpoint"| CKPT
+            end
+
+            subgraph TargetNode["Target GPU Node (Resume)"]
+                direction TB
+                CSI["Checkpoint CSI Driver<br/>(DaemonSet Plugin)"]
+                P2["Restored Pod<br/>(runsc restore)"]
+                CSI -->|"Mounts volume before start"| P2
+            end
         end
     end
 
     S3[("S3 Object Storage<br/>airuntime-snapshots bucket")]
 
-    %% Interactions across Control Plane, API Server, Operator, and Agent
-    AS -->|"1. Injects spec.paused / spec.restore"| K8sAPI
-    K8sAPI -->|"2. Watches AIRuntime CR"| AO
-    AO -->|"3. Creates SnapshotJob CR"| K8sAPI
-    K8sAPI -->|"4. Watches & reconciles SnapshotJob"| AG
+    AS -->|"1. Patches spec.paused / spec.restore"| KAPI
+    KAPI -->|"2. Watches AIRuntime CR"| AO
+    AO -->|"3. Creates SnapshotJob CR"| KAPI
+    KAPI -->|"4. Watches assigned SnapshotJob"| AG
     CKPT -->|"5. Streams checkpoint"| S3
-    AG -.->|"6. Updates status: Ready"| K8sAPI
-    AO -->|"Schedules pod with CSI volume"| P2
-    S3 -.->|"Downloads checkpoint when scheduled"| CSI
+    AO -->|"Schedules restored pod"| KAPI
+    S3 -.->|"Downloads checkpoint on restore"| CSI
 ```
 
 ### Eligibility and Pre-requisites
