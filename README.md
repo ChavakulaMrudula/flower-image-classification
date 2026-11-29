@@ -348,57 +348,7 @@ flowchart LR
     CR -->|"12. status sync: Running"| AS
     AS -->|"13. patch spec.paused = false"| CR
     AS -->|"14. mark snapshot record failed<br/>(failure_reason)"| DB
-```
-
-#### Pause Sequence Diagram
-
-```mermaid
-sequenceDiagram
-    autonumber
-    actor U as Customer
-    participant S as airuntime-service
-    participant D as airuntime-service DB
-    participant K as Kubernetes API server
-    participant O as airuntime-operator
-    participant A as sandbox-sr-operator<br/>(GPU node)
-    participant B as S3<br/>(airuntime-snapshots)
-
-    U->>S: POST .../airuntimes/{id}/pause
-    S->>S: check permissions, status Running
-    S->>D: create snapshot record (status pending), phase Pausing
-    S->>K: patch AIRuntime CR (spec.paused = true)
-    S-->>U: 202 Pausing
-    K-->>O: watch: spec.paused = true
-    O->>K: create SnapshotJob CR
-    K-->>A: watch: SnapshotJob for this node
-    opt vLLM only
-        A->>A: vLLM POST /pause (drain in-flight requests)
-        A->>A: vLLM POST /sleep (free KV cache from GPU)
-    end
-    A->>A: VRAM check (≤ 5 GB)
-    alt VRAM ≤ 5 GB
-        A->>A: cuda-checkpoint lock
-        A->>A: cuda-checkpoint checkpoint (GPU memory → CPU RAM)
-        A->>A: runsc checkpoint (to node disk)
-        A->>B: zstd + multipart upload, sha256
-        A->>K: update SnapshotJob Ready (URI, size, sha256, GPU facts)
-        K-->>O: watch: SnapshotJob Ready
-        O->>K: delete pod + GPU claim, phase Paused
-        K-->>S: status sync: Paused
-        S->>D: save URI, size, sha256, build_descriptor (status ready)
-        S->>S: stop compute billing
-    else VRAM > 5 GB
-        opt vLLM only
-            A->>A: vLLM POST /wake_up, POST /resume
-        end
-        A->>K: update SnapshotJob Failed (gpu_memory_exceeds_threshold)
-        K-->>O: watch: SnapshotJob Failed
-        O->>K: phase Running + PauseFailed (pod and GPU kept), delete SnapshotJob
-        K-->>S: status sync: Running + PauseFailed
-        S->>K: patch AIRuntime CR (spec.paused = false)
-        S->>D: mark snapshot record failed (failure_reason)
-    end
-```
+``ram
 
 ---
 
@@ -704,35 +654,6 @@ The API accepts the resume request and returns the full AIRuntime, the same resp
 
 ---
 
-## 3. Error Response Format
-
-All API errors follow the standard error response structure.
-
-**Example**
-
-```json
-{
-  "code": "invalid_status",
-  "message": "The GPU Instance must be Running to pause."
-}
-```
-
-| Field | Description |
-|---|---|
-| `code` | Machine-readable error identifier. |
-| `message` | Human-readable description of the error. |
-
-## 4. Lifecycle Transitions
-
-The following status transitions apply to the Pause and Resume operations:
-
-| Operation | Initial Status | Transitional Status | Final Status |
-|---|---|---|---|
-| Pause | `Running` | `Pausing` | `Paused` |
-| Resume | `Paused` | `Resuming` | `Running` |
-
-The API response confirms that the operation has been accepted and initiated. It does not indicate that snapshot creation or restoration has completed.
-
 ### Database Schema
 
 Snapshot records are tracked in `airuntime_snapshots`. One record is created for every pause attempt:
@@ -756,6 +677,20 @@ CREATE INDEX idx_airuntime_snapshots_airuntime_id ON airuntime_snapshots(airunti
 
 - **Status:** a record is created `pending` when the pause is accepted. It becomes `ready` when the snapshot is uploaded, with `storage_uri`, `size_bytes`, `sha256` and `build_descriptor` filled in, or `failed` when the pause fails, with only `failure_reason` set. These columns are nullable because a failed attempt has no snapshot.
 - **Failure reason:** the reason a pause failed is stored only here, in `failure_reason`. It is not stored on the runtime.
+
+**Example: how one snapshot record is filled, request by request**
+
+Each row shows the record after that request or event. `NULL` means the column has no value yet; `—` means the record no longer exists.
+
+| Request / event | What happens to the record | id | airuntime_id | status | failure_reason | storage_uri | size_bytes | sha256 | build_descriptor | created_at | updated_at |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1. `POST /pause` accepted | Record inserted | `9f1c2e3d-4b5a-6789-abcd-ef0123456789` | `a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d` | `pending` | `NULL` | `NULL` | `NULL` | `NULL` | `NULL` | `2026-11-30 10:00:00+00` | `2026-11-30 10:00:00+00` |
+| 2. Pause succeeded (SnapshotJob `Ready`) | Same record updated | `9f1c2e3d-4b5a-6789-abcd-ef0123456789` | `a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d` | `ready` | `NULL` | `s3://airuntime-snapshots/org-proj-default/a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d/sj-9f1c2e3d-4b5a-6789-abcd-ef0123456789.tar.zst` | `4294967296` | `3a7bd3e2360a3d29eea436fcfb7e44c735d117c42d1c1835420b6b9942dd4f1b` | `{"pod": {"image": "harbor.neev.work/gpu/vllm:0.1.5", "cpu": "8", "memory": "64Gi"}, "node": {"gpuModel": "NVIDIA GeForce RTX 5090", "gpuCount": 1, "driverVersion": "570.86.15", "runscVersion": "release-20261109.0"}}` | `2026-11-30 10:00:00+00` | `2026-11-30 10:02:10+00` |
+| 2. Pause failed (SnapshotJob `Failed`, VRAM > 5 GB) — instead of the row above | Same record updated | `9f1c2e3d-4b5a-6789-abcd-ef0123456789` | `a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d` | `failed` | `gpu_memory_exceeds_threshold` | `NULL` | `NULL` | `NULL` | `NULL` | `2026-11-30 10:00:00+00` | `2026-11-30 10:00:05+00` |
+| 3. `POST /resume` failed (after a `ready` pause) | Same record updated; snapshot kept | `9f1c2e3d-4b5a-6789-abcd-ef0123456789` | `a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d` | `ready` | `resume_failed` | `s3://airuntime-snapshots/org-proj-default/a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d/sj-9f1c2e3d-4b5a-6789-abcd-ef0123456789.tar.zst` | `4294967296` | `3a7bd3e2360a3d29eea436fcfb7e44c735d117c42d1c1835420b6b9942dd4f1b` | `{"pod": {"image": "harbor.neev.work/gpu/vllm:0.1.5", "cpu": "8", "memory": "64Gi"}, "node": {"gpuModel": "NVIDIA GeForce RTX 5090", "gpuCount": 1, "driverVersion": "570.86.15", "runscVersion": "release-20261109.0"}}` | `2026-11-30 10:00:00+00` | `2026-11-30 12:05:00+00` |
+| 3. `POST /resume` succeeded (after a `ready` pause) | Record deleted, snapshot deleted from S3 | — | — | — | — | — | — | — | — | — | — |
+
+A pause ends as either `ready` or `failed`, never both. A `ready` record is deleted only after a successful resume.
 - **Automatic Cleanup (`ON DELETE CASCADE`):** If the customer deletes the AIRuntime, all associated snapshots are automatically pruned.
 - **Fast Pre-check:** `build_descriptor` stores GPU hardware facts (model, driver version, `runsc` build) for instant compatibility validation during resume.
 
