@@ -63,75 +63,38 @@ The architecture is structured around three core components:
 - **Checkpoint CSI driver:** Downloads the checkpoint from S3 object storage
   and mounts it to the restored pod on the assigned node before the container starts.
 
-The control plane never talks to the GPU node directly. `airuntime-service` validates
-the request and records it, then writes the desired state to the AIRuntime CR in the
-Kubernetes API server of the region's data-plane cluster. From there, each component
-watches for a change, acts on it, and writes its result back to the API server.
-
-**Where the AIRuntime CR is.** The CR lives in the Kubernetes API server of the
-runtime's region. `airuntime-service` patches it there directly, through its client for
-that region's cluster.
-
 ```mermaid
-%%{init: {"flowchart": {"nodeSpacing": 60, "rankSpacing": 90, "padding": 20}}}%%
 flowchart LR
-    U["Customer"] -->|"1P: POST /pause<br/>1R: POST /resume"| A1
-
-    subgraph CP["Control Plane: airuntime-service"]
-        direction LR
-        A1["Authenticate (JWT / API key),<br/>authorize (OPA)"] -->|"2P / 2R"| A2["Load runtime from DB<br/>(org, project, region)"]
-        A2 -->|"3P / 3R"| Q{"pause or<br/>resume?"}
-
-        Q -->|"4P: pause"| P1["Status is Running,<br/>runtime eligible"]
-        P1 -->|"5P"| P2["One transaction:<br/>snapshot record,<br/>Running → Pausing,<br/>audit entry"]
-
-        Q -->|"4R: resume"| R1["Status is Paused,<br/>load snapshot record"]
-        R1 -->|"5R"| R2["build_descriptor matches<br/>a GPU node"]
-        R2 -->|"6R"| R3["Reserve GPU<br/>(inventory-service)"]
-        R3 -->|"7R"| R4["Paused → Resuming,<br/>audit entry"]
-
-        P2 -->|"6P"| K1
-        R4 -->|"8R"| K1
-        K1["Update AIRuntime CR"] -->|"9P / 11R"| RET["Return 202<br/>Pausing / Resuming"]
-
-        SYNC["Status sync:<br/>Paused → save snapshot, stop billing<br/>Running → resume billing, delete snapshot"]
+    subgraph CP["Control Plane (CP)"]
+        direction TB
+        U["Customer"] -->|"POST /pause or /resume"| AS["airuntime-service<br/>(API, Eligibility, GPU Reservation)"]
+        AS -->|"Sets spec.paused / spec.restore"| CR["AIRuntime CR"]
     end
 
-    subgraph DP["Data Plane: regional Kubernetes cluster"]
-        direction LR
-        subgraph API["Kubernetes API server (regional DP cluster)"]
+    subgraph DP["Data Plane (DP - Regional Kubernetes Cluster)"]
+        AO["airuntime-operator<br/>(AIRuntime Reconciler)"]
+
+        subgraph SourceNode["Source GPU Node (Pause)"]
+        direction TB
+            SJ["SnapshotJob CR"] -->|"Reconciles"| AG["sandbox-sr-operator<br/>(DaemonSet)"]
+            AG -->|"1. VRAM Threshold Check & Detach"| P1["Source Pod"]
+            P1 -->|"2. runsc checkpoint<br/>(Capture CPU state & RAM)"| CKPT["Local Checkpoint"]
+        end
+
+        subgraph TargetNode["Target GPU Node (Resume)"]
             direction TB
-            CR["AIRuntime CR"]
-            SJ["SnapshotJob CR"]
-        end
-        CR -->|"10P / 12R"| AO["airuntime-operator<br/>(watches AIRuntime CR)"]
-
-        subgraph PAUSE["Pause: source GPU node"]
-            direction LR
-            AG["sandbox-sr-operator<br/>(sandbox-snapshot-agent):<br/>GPU memory check (≤ 5 GB),<br/>CUDA suspend,<br/>container checkpoint"]
+            CSI["Checkpoint CSI Driver<br/>(DaemonSet Plugin)"] -->|"Mounts volume before start"| P2["Restored Pod<br/>(runsc restore)"]
         end
 
-        subgraph RESUME["Resume: target GPU node"]
-            direction LR
-            RP["Restore pod<br/>(checkpoint volume)"] -->|"14R: scheduled to node"| CSI["Checkpoint CSI driver:<br/>download, verify sha256,<br/>mount"]
-            CSI -->|"16R"| RS["runsc restore,<br/>CUDA resume,<br/>pod Ready"]
-        end
-
-        AO -->|"11P: spec.paused:<br/>create SnapshotJob<br/>(stored in API server)"| SJ
-        SJ -->|"12P: agent watches API server,<br/>picks up the job, executes it"| AG
-        AO -->|"13R: spec.restore:<br/>create restore pod"| RP
-        AG -->|"14P: updates SnapshotJob: Ready"| SJ
-        SJ -->|"15P: sees Ready"| AO
-        RS -->|"17R: pod Ready"| AO
+        AO -->|"Creates SnapshotJob CR"| SJ
+        AO -->|"Schedules pod with CSI volume"| P2
     end
 
-    S3[("Object storage<br/>airuntime-snapshots")]
+    S3[("S3 Object Storage<br/>airuntime-snapshots bucket")]
 
-    K1 -->|"7P / 9R: get AIRuntime CR"| CR
-    K1 -->|"8P: patch spec.paused = true<br/>10R: patch spec.restore"| CR
-    AG -->|"13P: upload"| S3
-    S3 -->|"15R: download"| CSI
-    AO -->|"16P: phase Paused<br/>18R: phase Running"| SYNC
+    CR -->|"Watches CR"| AO
+    CKPT -->|"3. Streams checkpoint"| S3
+    S3 -.->|"Downloads checkpoint when scheduled"| CSI
 ```
 
 ### Eligibility and Pre-requisites
