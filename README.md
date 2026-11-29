@@ -124,7 +124,7 @@ When a user triggers Pause (`POST .../airuntimes/{id}/pause`), the runtime is pa
    `sandbox-sr-operator` (`sandbox-snapshot-agent`) watches the API server, claims the `SnapshotJob` on its worker node, and inspects the container:
    - **If active VRAM > 5 GB (`vramThresholdMB: 5120`):**
      - The workload is not touched: no CUDA lock, no checkpoint. `sandbox-sr-operator` marks the `SnapshotJob` `Failed` with reason `gpu_memory_exceeds_threshold`.
-     - `airuntime-operator` sets the phase back to `Running`. `airuntime-service` sets `spec.paused = false` and marks the snapshot record `failed` with `failure_reason = gpu_memory_exceeds_threshold`. The reason is stored only in the snapshot record; `GET .../airuntimes/{id}` reads it from there and shows it as the runtime's `reason`, advising the user to stop the runtime if they want to release the GPU.
+     - `airuntime-operator` sets the phase back to `Running`. `airuntime-service` sets `spec.paused = false` and marks the snapshot record `failed` with `failure_reason = gpu_memory_exceeds_threshold`.
    - **If active VRAM ≤ 5 GB:**
      - The operator continues with container capture.
 5. **Lock CUDA Execution (`cuda-checkpoint --action lock`):**
@@ -348,7 +348,6 @@ flowchart LR
     CR -->|"8. status sync: Running"| AS
     AS -->|"8. patch spec.paused = false"| CR
     AS -->|"8. mark snapshot record failed<br/>(failure_reason)"| DB
-    AS -->|"9. GET shows Running +<br/>reason from snapshot record"| U
 ```
 
 #### Pause Sequence Diagram
@@ -398,9 +397,6 @@ sequenceDiagram
         K-->>S: status sync: Running + PauseFailed
         S->>K: patch AIRuntime CR (spec.paused = false)
         S->>D: mark snapshot record failed (failure_reason)
-        U->>S: GET .../airuntimes/{id}
-        S->>D: read latest snapshot record
-        S-->>U: Running, reason: GPU memory above 5 GB pause limit
     end
 ```
 
@@ -664,18 +660,6 @@ The pause request returns `202 Pausing` first; the active GPU memory is checked 
    | `status` | `failed` |
    | `failure_reason` | `gpu_memory_exceeds_threshold` |
 
-4. On `GET .../airuntimes/{airuntime_id}`, `airuntime-service` reads the latest snapshot record and returns its `failure_reason` as the runtime's `reason`:
-
-```json
-{
-  "id": "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
-  "name": "my-vllm-runtime",
-  "status": "Running",
-  "reason": "Active GPU memory is above the 5 GB pause limit, so the runtime was not paused. Stop the runtime to release the GPU.",
-  ...
-}
-```
-
 ## 2. Resume AIRuntime
 
 Initiates the resume operation for a paused AIRuntime.
@@ -771,7 +755,7 @@ CREATE INDEX idx_airuntime_snapshots_airuntime_id ON airuntime_snapshots(airunti
 ```
 
 - **Status:** a record is created `pending` when the pause is accepted. It becomes `ready` when the snapshot is uploaded, with `storage_uri`, `size_bytes`, `sha256` and `build_descriptor` filled in, or `failed` when the pause fails, with only `failure_reason` set. These columns are nullable because a failed attempt has no snapshot.
-- **Failure reason:** the reason a pause or resume failed is stored only here, in `failure_reason`. It is not stored on the runtime. When building the response for `GET .../airuntimes/{id}`, `airuntime-service` reads the runtime's latest snapshot record and, if `failure_reason` is set, shows it as the runtime's `reason`. The next pause or resume attempt replaces it.
+- **Failure reason:** the reason a pause failed is stored only here, in `failure_reason`. It is not stored on the runtime.
 - **Automatic Cleanup (`ON DELETE CASCADE`):** If the customer deletes the AIRuntime, all associated snapshots are automatically pruned.
 - **Fast Pre-check:** `build_descriptor` stores GPU hardware facts (model, driver version, `runsc` build) for instant compatibility validation during resume.
 
