@@ -91,14 +91,17 @@ flowchart LR
 
         P2 --> K1
         R4 --> K1
-        K1["Patch AIRuntime CR in the<br/>region's Kubernetes API server:<br/>spec.paused = true / spec.restore"] --> RET["Return 202<br/>Pausing / Resuming"]
+        K1["Update AIRuntime CR"] --> RET["Return 202<br/>Pausing / Resuming"]
 
         SYNC["Status sync:<br/>Paused → save snapshot, stop billing<br/>Running → resume billing, delete snapshot"]
     end
 
     subgraph DP["Data Plane: regional Kubernetes cluster"]
         direction LR
-        CR["Kubernetes API server:<br/>AIRuntime CR"] --> AO["airuntime-operator<br/>(watches AIRuntime CR)"]
+        subgraph API["Kubernetes API server (regional DP cluster)"]
+            CR["AIRuntime CR"]
+        end
+        CR --> AO["airuntime-operator<br/>(watches AIRuntime CR)"]
 
         subgraph PAUSE["Pause: source GPU node"]
             direction LR
@@ -119,7 +122,8 @@ flowchart LR
 
     S3[("Object storage<br/>airuntime-snapshots")]
 
-    K1 -->|"patch"| CR
+    K1 -->|"1. get AIRuntime CR"| CR
+    K1 -->|"2. patch spec.paused = true<br/>or spec.restore"| CR
     AG -->|"upload"| S3
     S3 -->|"download"| CSI
     AO -->|"phase Paused / Running"| SYNC
