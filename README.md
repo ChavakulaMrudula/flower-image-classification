@@ -508,11 +508,9 @@ flowchart LR
             end
             R10["Container starts:<br/>runsc restore<br/>(from mounted checkpoint)"]
             R11["cuda-checkpoint restore + unlock<br/>(CPU RAM → GPU memory)"]
-            R12["Health check 200"]
             KL -->|"8. before container start,<br/>kubelet calls CSI driver"| CSI
             CSI -->|"10. checkpoint mounted,<br/>container can start"| R10
             R10 -->|"11"| R11
-            R11 -->|"12"| R12
         end
     end
 
@@ -526,11 +524,11 @@ flowchart LR
     AO -->|"6. create restore pod<br/>(GPU claim, restore annotation,<br/>CSI volume)"| RP
     RP -->|"7. airuntime-reconciler assigns<br/>restore pod to target GPU node"| KL
     S3 -->|"9. download checkpoint,<br/>verify sha256"| CSI
-    R12 -->|"13. pod Ready"| AO
-    AO -->|"14. restore serving endpoints,<br/>phase Running"| CR
-    CR -->|"15. status sync: Running"| AS
-    AS -->|"16. resume compute billing,<br/>delete snapshot record"| DB
-    AS -->|"16. delete snapshot"| S3
+    R11 -->|"12. pod Ready"| AO
+    AO -->|"13. update AIRuntime CR<br/>phase Running"| CR
+    CR -->|"14. status sync: mark runtime Running<br/>in DB, resume compute billing"| AS
+    AS -->|"15. delete snapshot from S3"| S3
+    AS -->|"16. delete snapshot record"| DB
 ```
 
 ---
@@ -572,13 +570,11 @@ flowchart LR
             R11["cuda-checkpoint restore + unlock<br/>(CPU RAM → GPU memory)"]
             R12["vLLM POST /wake_up<br/>(re-allocate KV cache)"]
             R13["vLLM POST /resume<br/>(accept requests)"]
-            R14["Health check 200"]
             KL -->|"8. before container start,<br/>kubelet calls CSI driver"| CSI
             CSI -->|"10. checkpoint mounted,<br/>container can start"| R10
             R10 -->|"11"| R11
             R11 -->|"12"| R12
             R12 -->|"13"| R13
-            R13 -->|"14"| R14
         end
     end
 
@@ -592,26 +588,16 @@ flowchart LR
     AO -->|"6. create restore pod<br/>(GPU claim, restore annotation,<br/>CSI volume)"| RP
     RP -->|"7. airuntime-reconciler assigns<br/>restore pod to target GPU node"| KL
     S3 -->|"9. download checkpoint,<br/>verify sha256"| CSI
-    R14 -->|"15. pod Ready"| AO
-    AO -->|"16. restore serving endpoints,<br/>phase Running"| CR
-    CR -->|"17. status sync: Running"| AS
-    AS -->|"18. resume compute billing,<br/>delete snapshot record"| DB
-    AS -->|"18. delete snapshot"| S3
+    R13 -->|"14. pod Ready"| AO
+    AO -->|"15. update AIRuntime CR<br/>phase Running"| CR
+    CR -->|"16. status sync: mark runtime Running<br/>in DB, resume compute billing"| AS
+    AS -->|"17. delete snapshot from S3"| S3
+    AS -->|"18. delete snapshot record"| DB
 ```
 
 ---
 
 # AIRuntime Pause and Resume APIs
-
-## Overview
-
-The Pause and Resume APIs allow customers to manage the lifecycle of GPU AIRuntime instances without permanently deleting them.
-
-Pausing an AIRuntime captures its supported runtime state and stores the resulting snapshot. Once the operation succeeds, the runtime transitions to `Paused`, allowing its compute resources to be released while retaining the state required for a subsequent resume.
-
-Resuming an AIRuntime restores the saved snapshot onto a compatible GPU node in the same region. The runtime returns to `Running` once the restore operation completes successfully.
-
-Both operations are asynchronous. The APIs initiate the requested operation and return the corresponding transitional status. The final status is updated by the AIRuntime control plane as the operation progresses.
 
 ## API Endpoints
 
@@ -642,15 +628,46 @@ No request body is required.
 
 <badge color="success">202 Accepted</badge>
 
-The API accepts the pause request and transitions the AIRuntime to `Pausing`. Snapshot creation and persistence continue asynchronously.
+The API accepts the pause request and returns the AIRuntime (`AIRuntimeResponse`, the same object returned by `GET .../airuntimes/{airuntime_id}`) with `status` set to `Pausing`. Snapshot creation continues asynchronously.
 
 ```json
 {
   "id": "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
   "name": "my-vllm-runtime",
   "region": "as-south-1",
+  "project": "my-data-science-team",
+  "gpuConfigID": "b2c3d4e5-f6a7-8b9c-0d1e-2f3a4b5c6d7e",
+  "planId": "gpu-rtx5090-32g-8cpu-64g-ondemand-1h",
+  "templateID": "tpl-vllm",
+  "templateName": "vLLM Inference",
+  "gpuCount": 1,
+  "sshKeys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI..."],
+  "customPorts": [
+    { "name": "vllm-api", "containerPort": 8000, "protocol": "TCP", "serviceType": "External" }
+  ],
+  "udpPortRanges": [],
   "status": "Pausing",
-  "reason": null
+  "reason": null,
+  "createdAt": "2026-11-20T10:30:00Z",
+  "killedAt": null,
+  "storage": {
+    "id": "550e8400-e29b-41d4-a716-446655440000",
+    "type": "persistent",
+    "subType": "network",
+    "name": "my-storage-volume",
+    "sizeGB": 100,
+    "planId": "storage-network-standard-1gb-1h"
+  },
+  "uiAccess": {
+    "name": "JupyterLab",
+    "directUrl": "http://10.10.10.10:32000",
+    "proxyUrl": "http://test-org-test-project-my-vllm-runtime.httpproxy.ai.neevcloud.com",
+    "password": "jupyter-token-12345"
+  },
+  "sshAccess": {
+    "directCommand": "ssh root@10.99.1.26 -p 30022",
+    "proxyCommand": "ssh test-org-test-project-my-vllm-runtime@sshproxy.ai.neevcloud.com -i ~/.ssh/id_rsa"
+  }
 }
 ```
 
@@ -682,15 +699,46 @@ No request body is required.
 
 <badge color="success">202 Accepted</badge>
 
-The API accepts the resume request and transitions the AIRuntime to `Resuming`. The control plane reserves compatible GPU resources and initiates snapshot restoration asynchronously.
+The API accepts the resume request and returns the AIRuntime (`AIRuntimeResponse`, the same object returned by `GET .../airuntimes/{airuntime_id}`) with `status` set to `Resuming`. The snapshot is restored asynchronously.
 
 ```json
 {
   "id": "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
   "name": "my-vllm-runtime",
   "region": "as-south-1",
+  "project": "my-data-science-team",
+  "gpuConfigID": "b2c3d4e5-f6a7-8b9c-0d1e-2f3a4b5c6d7e",
+  "planId": "gpu-rtx5090-32g-8cpu-64g-ondemand-1h",
+  "templateID": "tpl-vllm",
+  "templateName": "vLLM Inference",
+  "gpuCount": 1,
+  "sshKeys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI..."],
+  "customPorts": [
+    { "name": "vllm-api", "containerPort": 8000, "protocol": "TCP", "serviceType": "External" }
+  ],
+  "udpPortRanges": [],
   "status": "Resuming",
-  "reason": null
+  "reason": null,
+  "createdAt": "2026-11-20T10:30:00Z",
+  "killedAt": null,
+  "storage": {
+    "id": "550e8400-e29b-41d4-a716-446655440000",
+    "type": "persistent",
+    "subType": "network",
+    "name": "my-storage-volume",
+    "sizeGB": 100,
+    "planId": "storage-network-standard-1gb-1h"
+  },
+  "uiAccess": {
+    "name": "JupyterLab",
+    "directUrl": "http://10.10.10.10:32000",
+    "proxyUrl": "http://test-org-test-project-my-vllm-runtime.httpproxy.ai.neevcloud.com",
+    "password": "jupyter-token-12345"
+  },
+  "sshAccess": {
+    "directCommand": "ssh root@10.99.1.26 -p 30022",
+    "proxyCommand": "ssh test-org-test-project-my-vllm-runtime@sshproxy.ai.neevcloud.com -i ~/.ssh/id_rsa"
+  }
 }
 ```
 
