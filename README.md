@@ -302,32 +302,63 @@ flowchart LR
 
 #### 3. Pause Failure
 
-If the GPU memory is still above 5 GB at the VRAM threshold check (and, for vLLM, after the
-sleep), no checkpoint is taken and the runtime is returned to service:
+If the GPU memory is above 5 GB at the VRAM threshold check, no checkpoint is taken and
+the runtime keeps running on the same GPU:
+
+1. **User Request & Validation:** The customer calls `/pause`. `airuntime-service` checks permissions, verifies the runtime is `Running`, creates a pending snapshot record, and sets the phase to `Pausing`.
+2. **Spec Patch via Kubernetes API Server:** `airuntime-service` patches `spec.paused = true` on the AIRuntime CR and returns `202 Pausing`.
+3. **SnapshotJob Creation:** `airuntime-operator` sees `spec.paused = true` and creates the SnapshotJob CR in the Kubernetes API server.
+4. **SnapshotJob Claimed:** `sandbox-sr-operator` on the runtime's GPU node watches the API server and claims the SnapshotJob.
+5. **VRAM Threshold Check Fails:** Active GPU memory is above 5 GB. No CUDA lock, no `cuda-checkpoint` checkpoint and no `runsc` checkpoint are run. For vLLM, the engine is woken again (`POST /wake_up`, then `POST /resume`).
+6. **SnapshotJob Failed:** `sandbox-sr-operator` marks the SnapshotJob `Failed` with reason `gpu_memory_exceeds_threshold`.
+7. **Runtime Back to Running:** `airuntime-operator` sees `Failed`, sets the phase back to `Running` with a `PauseFailed` condition, and deletes the failed SnapshotJob. The pod and GPU are never released.
+8. **Control Plane Update:** `airuntime-service` sees `Running` with `PauseFailed`. It patches `spec.paused = false`, marks the snapshot record `failed` with the reason, and sets the runtime's `reason`. Compute billing is unchanged.
+9. **Customer Sees the Reason:** On `GET .../airuntimes/{id}`, the runtime shows `Running` with the reason: active GPU memory is above the 5 GB pause limit, and the user can stop the runtime to release the GPU.
 
 ```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 60, "rankSpacing": 90, "padding": 20}}}%%
 flowchart LR
-    subgraph DP["Data Plane (DP - Regional Kubernetes Cluster)"]
-        subgraph Node["GPU Node"]
-            direction TB
-            AG["sandbox-sr-operator"] -->|"1. VRAM > 5 GB"| SKIP["No CUDA checkpoint,<br/>no runsc checkpoint"]
-            SKIP -->|"2. vLLM only:<br/>POST /wake_up, POST /resume"| POD["Runtime Pod<br/>keeps running"]
-        end
-        SJ["SnapshotJob CR<br/>Failed: gpu_memory_exceeds_threshold"]
-        AO["airuntime-operator"]
-        CR["AIRuntime CR"]
-    end
+    U["Customer"]
 
     subgraph CP["Control Plane (CP)"]
         direction TB
-        AS["airuntime-service"] -->|"7. delete snapshot record"| DB[("airuntime-service DB")]
-        AS -->|"8. show reason:<br/>cannot pause, stop to release GPU"| U["Customer"]
+        AS["airuntime-service"]
+        DB[("airuntime-service DB")]
     end
 
-    AG -->|"3. mark Failed"| SJ
-    SJ -->|"4. watch Failed"| AO
-    AO -->|"5. restore traffic,<br/>phase Running + PauseFailed"| CR
-    CR -->|"6. status sync"| AS
+    subgraph DP["Data Plane (DP - Regional Kubernetes Cluster)"]
+        direction LR
+        subgraph API["Kubernetes API server"]
+            direction TB
+            CR["AIRuntime CR"]
+            SJ["SnapshotJob CR"]
+        end
+
+        AO["airuntime-operator"]
+
+        subgraph Node["GPU Node"]
+            direction TB
+            AG["sandbox-sr-operator"]
+            C5["VRAM check: > 5 GB"]
+            C6["No CUDA lock,<br/>no checkpoint<br/>(vLLM: /wake_up, /resume)"]
+            AG -->|"5"| C5
+            C5 -->|"5"| C6
+        end
+    end
+
+    U -->|"1. POST /pause"| AS
+    AS -->|"1. validate Running,<br/>create snapshot record,<br/>phase Pausing"| DB
+    AS -->|"2. patch spec.paused = true<br/>(returns 202 Pausing)"| CR
+    CR -->|"3. operator watches,<br/>sees spec.paused"| AO
+    AO -->|"3. create SnapshotJob<br/>(stored in API server)"| SJ
+    SJ -->|"4. agent watches,<br/>claims job for its node"| AG
+    AG -->|"6. update SnapshotJob Failed<br/>(gpu_memory_exceeds_threshold)"| SJ
+    SJ -->|"7. operator sees Failed"| AO
+    AO -->|"7. phase Running + PauseFailed,<br/>pod and GPU kept"| CR
+    CR -->|"8. status sync: Running"| AS
+    AS -->|"8. patch spec.paused = false"| CR
+    AS -->|"8. mark snapshot record failed,<br/>set reason"| DB
+    AS -->|"9. GET shows Running + reason"| U
 ```
 
 #### Pause Sequence Diagram
