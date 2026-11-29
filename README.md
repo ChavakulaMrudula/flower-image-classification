@@ -184,9 +184,15 @@ flowchart LR
 
         subgraph Node["GPU Node"]
             direction TB
-            AG["sandbox-sr-operator<br/>(sandbox-snapshot-agent)"]
-            POD["Runtime Pod<br/>(gVisor container)"]
-            CKPT["Local checkpoint<br/>(node disk)"]
+            AG["sandbox-sr-operator"]
+            C7["VRAM check (≤ 5 GB)"]
+            C8["cuda-checkpoint lock"]
+            C9["cuda-checkpoint checkpoint<br/>(GPU memory → CPU RAM)"]
+            C10["runsc checkpoint<br/>(to node disk)"]
+            AG -->|"7"| C7
+            C7 -->|"8"| C8
+            C8 -->|"9"| C9
+            C9 -->|"10"| C10
         end
     end
 
@@ -198,11 +204,7 @@ flowchart LR
     CR -->|"4. operator watches,<br/>sees spec.paused"| AO
     AO -->|"5. create SnapshotJob<br/>(stored in API server)"| SJ
     SJ -->|"6. agent watches,<br/>claims job for its node"| AG
-    AG -->|"7. VRAM check (≤ 5 GB)"| POD
-    AG -->|"8. cuda-checkpoint lock"| POD
-    AG -->|"9. cuda-checkpoint checkpoint<br/>(GPU memory → CPU RAM)"| POD
-    POD -->|"10. runsc checkpoint"| CKPT
-    CKPT -->|"11. zstd + multipart upload"| S3
+    C10 -->|"11. zstd + multipart upload"| S3
     AG -->|"12. update SnapshotJob Ready<br/>(URI, size, sha256, GPU facts)"| SJ
     SJ -->|"13. operator sees Ready"| AO
     AO -->|"14. delete pod + GPU claim,<br/>phase Paused"| CR
