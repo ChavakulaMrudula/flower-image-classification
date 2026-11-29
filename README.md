@@ -157,7 +157,6 @@ sequenceDiagram
     S->>K: patch AIRuntime (spec.paused = true)
     S-->>U: 202 Pausing
     O->>K: watch AIRuntime (spec.paused = true)
-    O->>O: serving condition false (pod leaves Service)
     O->>K: create SnapshotJob CR
     A->>K: watch SnapshotJob CR (pinned to node)
     Note over A: Executes pause operations on worker node container
