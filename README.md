@@ -1,4 +1,4 @@
-# RFC: AIRuntime GPU Pause and Resume (Phase 1: Standard Flow)
+# RFC: AIRuntime GPU Pause and Resume
 
 ## Problem Statement
 
