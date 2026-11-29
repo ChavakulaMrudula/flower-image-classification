@@ -362,36 +362,45 @@ sequenceDiagram
     participant K as Kubernetes API server
     participant O as airuntime-operator
     participant A as sandbox-sr-operator<br/>(GPU node)
-    participant P as Runtime Pod
     participant B as S3<br/>(airuntime-snapshots)
 
     U->>S: POST .../airuntimes/{id}/pause
     S->>S: check permissions, status Running
-    S->>D: create snapshot record, phase Pausing
+    S->>D: create snapshot record (status pending), phase Pausing
     S->>K: patch AIRuntime CR (spec.paused = true)
     S-->>U: 202 Pausing
     K-->>O: watch: spec.paused = true
     O->>K: create SnapshotJob CR
     K-->>A: watch: SnapshotJob for this node
-    A->>P: check active VRAM
+    opt vLLM only
+        A->>A: vLLM POST /pause (drain in-flight requests)
+        A->>A: vLLM POST /sleep (free KV cache from GPU)
+    end
+    A->>A: VRAM check (≤ 5 GB)
     alt VRAM ≤ 5 GB
-        A->>P: cuda-checkpoint --action lock
-        A->>P: cuda-checkpoint --action checkpoint (GPU memory → CPU RAM)
-        A->>P: runsc checkpoint (to node disk)
+        A->>A: cuda-checkpoint lock
+        A->>A: cuda-checkpoint checkpoint (GPU memory → CPU RAM)
+        A->>A: runsc checkpoint (to node disk)
         A->>B: zstd + multipart upload, sha256
         A->>K: update SnapshotJob Ready (URI, size, sha256, GPU facts)
         K-->>O: watch: SnapshotJob Ready
         O->>K: delete pod + GPU claim, phase Paused
         K-->>S: status sync: Paused
-        S->>D: save URI, size, sha256, build_descriptor
+        S->>D: save URI, size, sha256, build_descriptor (status ready)
         S->>S: stop compute billing
     else VRAM > 5 GB
+        opt vLLM only
+            A->>A: vLLM POST /wake_up, POST /resume
+        end
         A->>K: update SnapshotJob Failed (gpu_memory_exceeds_threshold)
         K-->>O: watch: SnapshotJob Failed
-        O->>K: phase Running
-        K-->>S: status sync: Running
+        O->>K: phase Running + PauseFailed (pod and GPU kept), delete SnapshotJob
+        K-->>S: status sync: Running + PauseFailed
         S->>K: patch AIRuntime CR (spec.paused = false)
         S->>D: mark snapshot record failed (failure_reason)
+        U->>S: GET .../airuntimes/{id}
+        S->>D: read latest snapshot record
+        S-->>U: Running, reason: GPU memory above 5 GB pause limit
     end
 ```
 
@@ -402,7 +411,7 @@ sequenceDiagram
 When a user triggers Resume (`POST .../airuntimes/{id}/resume`), the runtime is restored as follows:
 
 1. **User Request & Validation:**
-   The customer calls `POST /api/v1/orgs/{org_id}/projects/{project_id}/airuntimes/{id}/resume`. `airuntime-service` checks permissions, verifies the runtime is in `Paused` phase, and loads the active snapshot record (object storage URI, sha256 checksum, size, and `build_descriptor`).
+   The customer calls `/resume`. `airuntime-service` checks permissions, verifies the runtime is in `Paused` phase, and loads the active snapshot record (object storage URI, sha256 checksum, size, and `build_descriptor`).
 2. **Compatibility Check & GPU Reservation:**
    `airuntime-service` compares the snapshot's `build_descriptor` with regional inventory to ensure an identical GPU card (matching GPU model, NVIDIA driver version, and `runsc` build) is available. It reserves the matching GPU on the target node via `inventory-service` and transitions runtime phase to `Resuming`.
 3. **Spec Patch via Kubernetes API Server (`airuntime-service`):**
@@ -410,14 +419,19 @@ When a user triggers Resume (`POST .../airuntimes/{id}/resume`), the runtime is 
 4. **Pod Creation & Resource/Gate Attachment (`airuntime-operator`):**
    `airuntime-operator` watches the `AIRuntime` CR from the API server. Upon seeing `spec.restore = true`, it builds the restore pod, attaches the GPU resource claim, adds the gVisor restore annotation (`dev.gvisor.internal.restore.host-image-path`), and injects the Checkpoint CSI gate volume (`ckpt-gate`):
    ```yaml
-   volumes:
-   - name: ckpt-gate
-     csi:
-       driver: checkpoint.csi.neev.io
-       volumeAttributes:
-         objectRef: s3://airuntime-snapshots/<namespace>/<runtime_id>/<snapshot_id>.tar.zst
-         sha256: <recorded-sha256>
-         restoreId: <snapshot_id>
+   metadata:
+     annotations:
+       dev.gvisor.internal.restore.host-image-path: <scratch-root>/<snapshot_id>/checkpoint
+   spec:
+     nodeName: <target-gpu-node>
+     volumes:
+     - name: ckpt-gate
+       csi:
+         driver: checkpoint.csi.neev.io
+         volumeAttributes:
+           objectRef: s3://airuntime-snapshots/<namespace>/<runtime_id>/<snapshot_id>.tar.zst
+           sha256: <recorded-sha256>
+           restoreId: <snapshot_id>
    ```
    `airuntime-operator` submits this restore pod to the **Kubernetes API Server**.
 5. **Node Targeting (`airuntime-reconciler`):**
@@ -425,12 +439,31 @@ When a user triggers Resume (`POST .../airuntimes/{id}/resume`), the runtime is 
 6. **CSI Checkpoint Download (Before Container Creation):**
    Before calling `runsc` to create the container, the Checkpoint CSI driver (`checkpoint.csi.neev.io`) on the target GPU node downloads the snapshot from S3 onto the node's host path (`<scratch-root>/<snapshot_id>/checkpoint/`) and verifies its sha256 checksum.
 7. **runsc Restore (Container Startup):**
-   With the checkpoint downloaded on the host path, `runsc restore` starts the container directly from the downloaded checkpoint files.
+   With the checkpoint downloaded on the host path, `runsc restore` starts the container directly from the downloaded checkpoint files. containerd's runsc shim runs it because the pod carries the restore annotation; it is equivalent to:
+   ```bash
+   runsc --root /run/containerd/runsc/k8s.io restore \
+     --image-path=<scratch-root>/<snapshot_id>/checkpoint \
+     --direct \
+     <container-id>
+   ```
 8. **CUDA Re-attachment (`sandbox-sr-operator`):**
-   `sandbox-sr-operator` invokes `cuda-checkpoint --action restore` (re-attaches the physical GPU and restores GPU memory) and `cuda-checkpoint --action unlock` (unfreezes execution threads).
+   `sandbox-sr-operator` invokes `cuda-checkpoint --action restore` (re-attaches the physical GPU and copies GPU memory from CPU RAM back to the GPU) and `cuda-checkpoint --action unlock` (unfreezes execution threads), for each CUDA process in the container:
+   ```bash
+   # restore GPU memory and re-attach the GPU
+   runsc --root /run/containerd/runsc/k8s.io exec <container-id> \
+     /var/lib/cuda-checkpoint/cuda-checkpoint --action restore --pid <cuda-pid>
+
+   # unfreeze CUDA execution
+   runsc --root /run/containerd/runsc/k8s.io exec <container-id> \
+     /var/lib/cuda-checkpoint/cuda-checkpoint --action unlock --pid <cuda-pid>
+   ```
 9. **vLLM Wake & Resume (vLLM only):**
    - Calls `POST /wake_up` to re-allocate the KV cache in GPU memory.
    - Calls `POST /resume` to re-enable request handling.
+   ```bash
+   curl -s -X POST http://<pod-ip>:8000/wake_up
+   curl -s -X POST http://<pod-ip>:8000/resume
+   ```
 10. **Health Check, Return to Service & Cleanup:**
     - The container's readiness probe returns HTTP 200 OK.
     - `airuntime-operator` marks the pod Ready, restores serving endpoints, and updates `AIRuntime` phase to `Running` in the API server.
