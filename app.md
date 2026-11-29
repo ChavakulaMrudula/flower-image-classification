@@ -124,7 +124,7 @@ The pause flow executes sequentially across the control plane, operator, and nod
      - **If VRAM ≤ Threshold:** Proceeds with snapshot capture.
    - **Freeze Container:** Halts container cgroups processes to prevent filesystem and memory drift.
    - **CUDA Detach:** Executes `cuda-checkpoint` to safely detach `/dev/nvidia*` device handles and suspend remaining CUDA state.
-   - **runsc Checkpoint:** Captures CPU process memory into a local snapshot directory (~120 MB to <500 MB in seconds).
+   - **runsc Checkpoint:** Captures CPU process memory into a local snapshot directory.
    - **Stream to S3:** Compresses and uploads the checkpoint directly to S3 (`airuntime-snapshots` bucket), then marks `SnapshotJob` as `Ready`.
 4. **airuntime-operator & airuntime-service:**
    - If `Ready`: Deletes the pod and releases GPU claim. Sets runtime phase to `Paused`. Billing freezes compute charge to $0.00.
