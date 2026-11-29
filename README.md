@@ -63,50 +63,113 @@ The architecture is structured around three core components:
 - **Checkpoint CSI driver:** Downloads the checkpoint from S3 object storage
   and mounts it to the restored pod on the assigned node before the container starts.
 
+The control plane never talks to the GPU node directly. Every step passes through the
+Kubernetes API server of the regional data-plane cluster: a component writes a resource
+there, and the next component watches for that change and acts on it.
+
+**Pause**
+
 ```mermaid
 flowchart LR
-    subgraph CP["Control Plane (CP)"]
-        direction TB
-        U["Customer"] -->|"POST /pause or /resume"| AS["airuntime-service<br/>validates status and eligibility;<br/>resume: checks build_descriptor"]
-        AS -->|"resume: reserves matching GPU"| INV["inventory-service"]
-        AS -->|"Pausing / Resuming,<br/>snapshot record, build_descriptor"| DB[("airuntime-service DB")]
+    U["Customer"] -->|"1. POST /pause"| AS
+
+    subgraph CP["Control Plane"]
+        AS["airuntime-service"]
     end
 
-    subgraph DP["Data Plane (DP - Regional Kubernetes Cluster)"]
+    subgraph DP["Data Plane (regional Kubernetes cluster)"]
         subgraph API["Kubernetes API server"]
             direction TB
             CR["AIRuntime CR"]
             SJ["SnapshotJob CR"]
         end
-        AO["airuntime-operator<br/>(AIRuntime Reconciler)"]
-
-        subgraph SourceNode["Source GPU Node (Pause)"]
+        AO["airuntime-operator"]
+        subgraph Node["GPU node"]
             direction TB
-            AG["sandbox-sr-operator<br/>(DaemonSet)"] -->|"P1. GPU memory check<br/>(at most 5 GB)"| P1["Source Pod<br/>(running)"]
-            P1 -->|"P2. CUDA suspend<br/>(cuda-checkpoint lock + checkpoint)"| P1C["Source Pod<br/>(GPU memory in host RAM,<br/>GPU released)"]
-            P1C -->|"P3. Container checkpoint<br/>(runsc checkpoint)"| CKPT["Local Checkpoint"]
-        end
-
-        subgraph TargetNode["Target GPU Node (Resume)"]
-            direction TB
-            CSI["Checkpoint CSI Driver<br/>(DaemonSet Plugin)"] -->|"R2. Mount checkpoint<br/>(before container start)"| P2["Restored Pod<br/>(runsc restore)"]
-            P2 -->|"R3. CUDA resume<br/>(cuda-checkpoint restore + unlock)"| P3["Restored Pod<br/>(GPU attached, running)"]
+            AG["sandbox-sr-operator<br/>a. GPU memory check<br/>b. CUDA suspend<br/>c. container checkpoint"]
+            POD["Runtime pod"]
+            AG --- POD
         end
     end
 
-    S3[("S3 Object Storage<br/>airuntime-snapshots bucket")]
+    S3[("Object storage<br/>airuntime-snapshots")]
 
-    AS -->|"patches spec.paused / spec.restore"| CR
-    CR -->|"watches"| AO
-    AO -->|"pause: creates"| SJ
-    SJ -->|"watches (pinned to node)"| AG
-    CKPT -->|"P4. Upload checkpoint<br/>(zstd, multipart)"| S3
-    AG -->|"P5. SnapshotJob Ready<br/>(URI, size, sha256, GPU facts)"| SJ
-    AO -->|"P6. deletes pod + GPU claim,<br/>phase Paused"| CR
-    AO -->|"resume: creates restore pod<br/>with CSI volume"| P2
-    S3 -.->|"R1. Download checkpoint<br/>(verify sha256)"| CSI
-    CR -->|"status sync: Paused / Running"| AS
+    AS -->|"2. set spec.paused = true"| CR
+    CR -->|"3. sees spec.paused"| AO
+    AO -->|"4. create SnapshotJob"| SJ
+    SJ -->|"5. sees job for its node"| AG
+    AG -->|"6. upload checkpoint"| S3
+    AG -->|"7. set status Ready"| SJ
+    SJ -->|"8. sees Ready"| AO
+    AO -->|"9. delete pod, release GPU,<br/>set phase Paused"| CR
+    CR -->|"10. sees Paused"| AS
 ```
+
+1. The customer calls `POST .../pause` on `airuntime-service`.
+2. `airuntime-service` validates the request and sets `spec.paused = true` on the
+   AIRuntime CR in the API server.
+3. `airuntime-operator` watches AIRuntime CRs and sees `spec.paused`.
+4. It creates a SnapshotJob CR in the API server for the runtime's pod and node.
+5. `sandbox-sr-operator` on that GPU node watches SnapshotJobs and picks up the job. It
+   checks GPU memory, suspends CUDA, and takes the container checkpoint.
+6. It uploads the checkpoint to object storage.
+7. It sets the SnapshotJob status to `Ready`, with the checkpoint location, size, sha256
+   and GPU details.
+8. `airuntime-operator` sees the job is `Ready`.
+9. It deletes the pod, releases the GPU and sets the AIRuntime phase to `Paused`.
+10. `airuntime-service` sees `Paused`, saves the snapshot record and stops compute
+    billing.
+
+**Resume**
+
+```mermaid
+flowchart LR
+    U["Customer"] -->|"1. POST /resume"| AS
+
+    subgraph CP["Control Plane"]
+        AS["airuntime-service"]
+    end
+
+    subgraph DP["Data Plane (regional Kubernetes cluster)"]
+        subgraph API["Kubernetes API server"]
+            direction TB
+            CR["AIRuntime CR"]
+            RP["Restore pod"]
+        end
+        AO["airuntime-operator"]
+        subgraph Node["Target GPU node"]
+            direction TB
+            CSI["Checkpoint CSI driver"]
+            POD["Restored pod<br/>a. runsc restore<br/>b. CUDA resume"]
+            CSI -->|"6. mount checkpoint"| POD
+        end
+    end
+
+    S3[("Object storage<br/>airuntime-snapshots")]
+
+    AS -->|"2. set spec.restore<br/>(node, snapshot)"| CR
+    CR -->|"3. sees spec.restore"| AO
+    AO -->|"4. create restore pod<br/>with checkpoint volume"| RP
+    RP -->|"5. scheduled to node"| CSI
+    S3 -->|"download, verify sha256"| CSI
+    POD -->|"7. pod Ready"| AO
+    AO -->|"8. set phase Running"| CR
+    CR -->|"9. sees Running"| AS
+```
+
+1. The customer calls `POST .../resume` on `airuntime-service`.
+2. `airuntime-service` checks the snapshot is compatible, reserves a matching GPU, and
+   sets `spec.restore` (target node and snapshot) on the AIRuntime CR in the API server.
+3. `airuntime-operator` sees `spec.restore`.
+4. It creates the restore pod in the API server, pinned to the target node, with the GPU
+   claim and the checkpoint volume.
+5. The pod is scheduled to the target GPU node.
+6. Before the container starts, the Checkpoint CSI driver downloads the checkpoint from
+   object storage, verifies its sha256, and mounts it. `runsc restore` starts the
+   container from it, and CUDA is resumed on the new GPU.
+7. The pod passes its health check and becomes `Ready`.
+8. `airuntime-operator` returns the pod to the Service and sets the phase to `Running`.
+9. `airuntime-service` sees `Running`, resumes compute billing and deletes the snapshot.
 
 ### Eligibility and Pre-requisites
 
