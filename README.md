@@ -73,61 +73,83 @@ runtime's region. `airuntime-service` patches it there directly, through its cli
 that region's cluster.
 
 ```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 70, "rankSpacing": 110, "padding": 20}}}%%
 flowchart LR
-    U["Customer"] -->|"POST /pause<br/>POST /resume"| A1
+    U["Customer"]
 
-    subgraph CP["Control Plane: airuntime-service"]
-        direction LR
-        A1["Authenticate (JWT / API key),<br/>authorize (OPA)"] --> A2["Load runtime from DB<br/>(org, project, region)"]
-        A2 --> Q{"pause or<br/>resume?"}
-
-        Q -->|"pause"| P1["Status is Running,<br/>runtime eligible"]
-        P1 --> P2["One transaction:<br/>snapshot record,<br/>Running → Pausing,<br/>audit entry"]
-
-        Q -->|"resume"| R1["Status is Paused,<br/>load snapshot record"]
-        R1 --> R2["build_descriptor matches<br/>a GPU node"]
-        R2 --> R3["Reserve GPU<br/>(inventory-service)"]
-        R3 --> R4["Paused → Resuming,<br/>audit entry"]
-
-        P2 --> K1
-        R4 --> K1
-        K1["Update AIRuntime CR"] --> RET["Return 202<br/>Pausing / Resuming"]
-
-        SYNC["Status sync:<br/>Paused → save snapshot, stop billing<br/>Running → resume billing, delete snapshot"]
+    subgraph CP["Control Plane"]
+        direction TB
+        AS["airuntime-service"]
+        DB[("airuntime-service DB")]
+        INV["inventory-service"]
     end
 
     subgraph DP["Data Plane: regional Kubernetes cluster"]
         direction LR
-        subgraph API["Kubernetes API server (regional DP cluster)"]
+        subgraph API["Kubernetes API server"]
+            direction TB
             CR["AIRuntime CR"]
-        end
-        CR --> AO["airuntime-operator<br/>(watches AIRuntime CR)"]
-
-        subgraph PAUSE["Pause: source GPU node"]
-            direction LR
-            SJ["SnapshotJob CR"] --> AG["sandbox-sr-operator:<br/>GPU memory check (≤ 5 GB),<br/>CUDA suspend,<br/>container checkpoint"]
+            SJ["SnapshotJob CR"]
+            RP["Restore pod"]
         end
 
-        subgraph RESUME["Resume: target GPU node"]
-            direction LR
-            RP["Restore pod<br/>(checkpoint volume)"] --> CSI["Checkpoint CSI driver:<br/>download, verify sha256,<br/>mount"]
-            CSI --> RS["runsc restore,<br/>CUDA resume,<br/>pod Ready"]
+        AO["airuntime-operator"]
+
+        subgraph SRC["Source GPU node"]
+            AG["sandbox-sr-operator<br/>GPU memory check,<br/>CUDA suspend,<br/>container checkpoint"]
         end
 
-        AO -->|"spec.paused:<br/>create SnapshotJob"| SJ
-        AO -->|"spec.restore:<br/>create restore pod"| RP
-        AG -->|"SnapshotJob Ready"| AO
-        RS -->|"pod Ready"| AO
+        subgraph TGT["Target GPU node"]
+            direction TB
+            CSI["Checkpoint CSI driver"]
+            RS["runsc restore,<br/>CUDA resume"]
+        end
     end
 
     S3[("Object storage<br/>airuntime-snapshots")]
 
-    K1 -->|"1. get AIRuntime CR"| CR
-    K1 -->|"2. patch spec.paused = true<br/>or spec.restore"| CR
-    AG -->|"upload"| S3
-    S3 -->|"download"| CSI
-    AO -->|"phase Paused / Running"| SYNC
+    U -->|"P1, R1"| AS
+    AS -->|"P2, R2"| DB
+    AS -->|"R3"| INV
+    AS -->|"P3, R4"| CR
+    CR -->|"P4, R5"| AO
+    AO -->|"P5"| SJ
+    SJ -->|"P6"| AG
+    AG -->|"P7"| S3
+    AG -->|"P8"| AO
+    AO -->|"R6"| RP
+    RP -->|"R7"| CSI
+    S3 -->|"R7"| CSI
+    CSI -->|"R8"| RS
+    RS -->|"R8"| AO
+    AO -->|"P9, R9"| CR
+    CR -->|"P10, R10"| AS
 ```
+
+**P** = pause step, **R** = resume step.
+
+| Step | What happens |
+|---|---|
+| P1 | The customer calls `POST .../pause`. |
+| P2 | `airuntime-service` authenticates and authorizes the caller, checks the runtime is `Running` and eligible, then creates the snapshot record and sets the status to `Pausing`. |
+| P3 | It gets the AIRuntime CR from the region's Kubernetes API server and patches `spec.paused = true`. |
+| P4 | `airuntime-operator` sees `spec.paused`. |
+| P5 | It creates a SnapshotJob CR for the runtime's pod and node. |
+| P6 | `sandbox-sr-operator` on that node picks up the job: it checks GPU memory (at most 5 GB), suspends CUDA and takes the container checkpoint. |
+| P7 | It uploads the checkpoint to object storage. |
+| P8 | It marks the SnapshotJob `Ready`, and `airuntime-operator` sees it. |
+| P9 | `airuntime-operator` deletes the pod, releases the GPU and sets the phase to `Paused`. |
+| P10 | `airuntime-service` sees `Paused`, saves the snapshot details and stops compute billing. |
+| R1 | The customer calls `POST .../resume`. |
+| R2 | `airuntime-service` authenticates and authorizes the caller, checks the runtime is `Paused` and its `build_descriptor` matches a GPU node, then sets the status to `Resuming`. |
+| R3 | It reserves a matching GPU through `inventory-service`. |
+| R4 | It gets the AIRuntime CR from the region's Kubernetes API server and patches `spec.restore` (target node, GPU and snapshot). |
+| R5 | `airuntime-operator` sees `spec.restore`. |
+| R6 | It creates the restore pod, pinned to the target node, with the checkpoint volume. |
+| R7 | The Checkpoint CSI driver downloads the checkpoint from object storage, verifies its sha256 and mounts it. |
+| R8 | `runsc restore` starts the container and CUDA is resumed; the pod becomes `Ready`. |
+| R9 | `airuntime-operator` returns the pod to the Service and sets the phase to `Running`. |
+| R10 | `airuntime-service` sees `Running`, resumes compute billing and deletes the snapshot. |
 
 ### Eligibility and Pre-requisites
 
