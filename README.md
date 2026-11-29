@@ -145,7 +145,7 @@ sequenceDiagram
     participant B as Object storage<br/>(airuntime-snapshots)
 
     U->>S: POST .../airuntimes/{id}/pause
-    S->>S: validate, Running → Pausing, create snapshot record
+    S->>S: validate, Running → Pausing
     S->>O: spec.paused = true
     S-->>U: 202 Pausing
     O->>O: serving condition false (pod leaves Service)
