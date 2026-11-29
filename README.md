@@ -680,13 +680,13 @@ CREATE INDEX idx_airuntime_snapshots_airuntime_id ON airuntime_snapshots(airunti
 
 **Example: how one snapshot record is filled**
 
-| Request / event | status | failure_reason | storage_uri | size_bytes | sha256 | build_descriptor |
-|---|---|---|---|---|---|---|
-| `POST /pause` accepted | `pending` | `NULL` | `NULL` | `NULL` | `NULL` | `NULL` |
-| Pause succeeded | `ready` | `NULL` | `s3://airuntime-snapshots/.../sj-9f1c.tar.zst` | `4294967296` | `3a7bd3e2...` | `{"gpuModel": "RTX 5090", ...}` |
-| Pause failed (VRAM > 5 GB) | `failed` | `gpu_memory_exceeds_threshold` | `NULL` | `NULL` | `NULL` | `NULL` |
-| Resume failed | `ready` | `resume_failed` | unchanged | unchanged | unchanged | unchanged |
-| Resume succeeded | record deleted | | | | | |
+| Request / event | id | airuntime_id | status | failure_reason | storage_uri | size_bytes | sha256 | build_descriptor | created_at | updated_at |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `POST /pause` accepted | `9f1c...` | `a1b2...` | `pending` | `NULL` | `NULL` | `NULL` | `NULL` | `NULL` | `10:00` | `10:00` |
+| Pause succeeded | `9f1c...` | `a1b2...` | `ready` | `NULL` | `s3://airuntime-snapshots/.../sj-9f1c.tar.zst` | `4294967296` | `3a7bd3e2...` | `{"gpuModel": "RTX 5090", ...}` | `10:00` | `10:02` |
+| Pause failed (VRAM > 5 GB) | `9f1c...` | `a1b2...` | `failed` | `gpu_memory_exceeds_threshold` | `NULL` | `NULL` | `NULL` | `NULL` | `10:00` | `10:01` |
+| Resume failed | `9f1c...` | `a1b2...` | `ready` | `resume_failed` | `s3://airuntime-snapshots/.../sj-9f1c.tar.zst` | `4294967296` | `3a7bd3e2...` | `{"gpuModel": "RTX 5090", ...}` | `10:00` | `12:05` |
+| Resume succeeded | record deleted | | | | | | | | | |
 
 A pause ends as either `ready` or `failed`, never both. A `ready` record is deleted only after a successful resume.
 - **Automatic Cleanup (`ON DELETE CASCADE`):** If the customer deletes the AIRuntime, all associated snapshots are automatically pruned.
