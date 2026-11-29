@@ -348,7 +348,7 @@ flowchart LR
     CR -->|"12. status sync: Running"| AS
     AS -->|"13. patch spec.paused = false"| CR
     AS -->|"14. mark snapshot record failed<br/>(failure_reason)"| DB
-``ram
+```
 
 ---
 
