@@ -67,34 +67,45 @@ The architecture is structured around three core components:
 flowchart LR
     subgraph CP["Control Plane (CP)"]
         direction TB
-        U["Customer"] -->|"POST /pause or /resume"| AS["airuntime-service<br/>(API, Eligibility, GPU Reservation)"]
-        AS -->|"Sets spec.paused / spec.restore"| CR["AIRuntime CR"]
+        U["Customer"] -->|"POST /pause or /resume"| AS["airuntime-service<br/>validates status and eligibility;<br/>resume: checks build_descriptor"]
+        AS -->|"resume: reserves matching GPU"| INV["inventory-service"]
+        AS -->|"Pausing / Resuming,<br/>snapshot record, build_descriptor"| DB[("airuntime-service DB")]
     end
 
     subgraph DP["Data Plane (DP - Regional Kubernetes Cluster)"]
+        subgraph API["Kubernetes API server"]
+            direction TB
+            CR["AIRuntime CR"]
+            SJ["SnapshotJob CR"]
+        end
         AO["airuntime-operator<br/>(AIRuntime Reconciler)"]
 
         subgraph SourceNode["Source GPU Node (Pause)"]
-        direction TB
-            SJ["SnapshotJob CR"] -->|"Reconciles"| AG["sandbox-sr-operator<br/>(DaemonSet)"]
-            AG -->|"1. VRAM Threshold Check & Detach"| P1["Source Pod"]
-            P1 -->|"2. runsc checkpoint<br/>(Capture CPU state & RAM)"| CKPT["Local Checkpoint"]
+            direction TB
+            AG["sandbox-sr-operator<br/>(DaemonSet)"] -->|"P1. GPU memory check<br/>(at most 5 GB)"| P1["Source Pod<br/>(running)"]
+            P1 -->|"P2. CUDA suspend<br/>(cuda-checkpoint lock + checkpoint)"| P1C["Source Pod<br/>(GPU memory in host RAM,<br/>GPU released)"]
+            P1C -->|"P3. Container checkpoint<br/>(runsc checkpoint)"| CKPT["Local Checkpoint"]
         end
 
         subgraph TargetNode["Target GPU Node (Resume)"]
             direction TB
-            CSI["Checkpoint CSI Driver<br/>(DaemonSet Plugin)"] -->|"Mounts volume before start"| P2["Restored Pod<br/>(runsc restore)"]
+            CSI["Checkpoint CSI Driver<br/>(DaemonSet Plugin)"] -->|"R2. Mount checkpoint<br/>(before container start)"| P2["Restored Pod<br/>(runsc restore)"]
+            P2 -->|"R3. CUDA resume<br/>(cuda-checkpoint restore + unlock)"| P3["Restored Pod<br/>(GPU attached, running)"]
         end
-
-        AO -->|"Creates SnapshotJob CR"| SJ
-        AO -->|"Schedules pod with CSI volume"| P2
     end
 
     S3[("S3 Object Storage<br/>airuntime-snapshots bucket")]
 
-    CR -->|"Watches CR"| AO
-    CKPT -->|"3. Streams checkpoint"| S3
-    S3 -.->|"Downloads checkpoint when scheduled"| CSI
+    AS -->|"patches spec.paused / spec.restore"| CR
+    CR -->|"watches"| AO
+    AO -->|"pause: creates"| SJ
+    SJ -->|"watches (pinned to node)"| AG
+    CKPT -->|"P4. Upload checkpoint<br/>(zstd, multipart)"| S3
+    AG -->|"P5. SnapshotJob Ready<br/>(URI, size, sha256, GPU facts)"| SJ
+    AO -->|"P6. deletes pod + GPU claim,<br/>phase Paused"| CR
+    AO -->|"resume: creates restore pod<br/>with CSI volume"| P2
+    S3 -.->|"R1. Download checkpoint<br/>(verify sha256)"| CSI
+    CR -->|"status sync: Paused / Running"| AS
 ```
 
 ### Eligibility and Pre-requisites
@@ -108,11 +119,11 @@ For a runtime to support pause and resume, it must meet the following core requi
 
 ---
 
-### Implementation Plan: Standard Snapshot Flow
+### Implementation Plan
 
-#### Standard Pause Flow
+#### Pause Flow
 
-When a user triggers Pause (`POST .../airuntimes/{id}/pause`), all workloads follow the same standardized flow:
+When a user triggers Pause (`POST .../airuntimes/{id}/pause`), the runtime is paused as follows:
 
 1. **User Request & Validation:**
    The customer calls `POST /api/v1/orgs/{org_id}/projects/{project_id}/airuntimes/{id}/pause`. `airuntime-service` checks permissions, verifies the runtime is in `Running` phase, creates a pending snapshot record in the database, and transitions runtime phase to `Pausing`.
@@ -140,52 +151,48 @@ When a user triggers Pause (`POST .../airuntimes/{id}/pause`), all workloads fol
    - `airuntime-operator` sees `SnapshotJob` `Ready`, deletes the pod and GPU claim, and updates `AIRuntime` phase to `Paused` in the API server. Compute billing stops ($0.00).
    - `airuntime-service` sees `Paused` phase, saves the S3 URI, size, sha256, and `build_descriptor` JSON (pod specifications + node GPU hardware facts) into `airuntime_snapshots` table
 
-#### Pause Sequence Diagram
+#### Pause Flow Diagram
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    actor U as Customer (console)
-    participant S as airuntime-service
-    participant K as Kubernetes API Server
-    participant O as airuntime-operator
-    participant A as sandbox-sr-operator<br/>(sandbox-snapshot-agent on GPU node)
-    participant B as Object storage<br/>(airuntime-snapshots)
-
-    U->>S: POST .../airuntimes/{id}/pause
-    S->>S: validate, Running → Pausing, create snapshot record
-    S->>K: patch AIRuntime (spec.paused = true)
-    S-->>U: 202 Pausing
-    O->>K: watch AIRuntime (spec.paused = true)
-    O->>K: create SnapshotJob CR
-    A->>K: watch SnapshotJob CR (pinned to node)
-    Note over A: Executes pause operations on worker node container
-    A->>A: pre-check memory, GPU VRAM, scratch disk
-    alt GPU VRAM ≤ Threshold (Standard Flow)
-        A->>A: cuda-checkpoint --action lock
-        A->>A: runsc checkpoint (cuda-checkpoint)
-        A->>B: compressed multipart upload + sha256
-        A->>K: update SnapshotJob Ready (location, size, sha256, GPU facts)
-        O->>K: watch SnapshotJob Ready
-        O->>O: delete pod and GPU claim, phase Paused
-        O->>K: update AIRuntime phase Paused
-        S->>S: save build_descriptor and snapshot loaction,size,sha 256 to snapshot table
-        S->>S: PAUSE to billing
-    else GPU VRAM > Threshold (Acknowledge Cannot Pause)
-        A->>K: update SnapshotJob Failed (gpu_memory_exceeds_threshold)
-        O->>K: watch SnapshotJob Failed
-        O->>O: restore serving condition, unpause pod
-        O->>K: update AIRuntime phase Running + PauseFailed
-        S->>S: delete snapshot record
-        S-->>U: Alert: Active VRAM exceeds threshold - cannot pause, stop to release compute
+flowchart LR
+    subgraph CP["Control Plane (CP)"]
+        direction TB
+        U["Customer"] -->|"1. POST /pause"| AS["airuntime-service<br/>validate Running,<br/>phase Pausing"]
+        AS -->|"2. create snapshot record"| DB[("airuntime-service DB")]
     end
+
+    subgraph DP["Data Plane (DP - Regional Kubernetes Cluster)"]
+        CR["AIRuntime CR<br/>(Kubernetes API server)"]
+        AO["airuntime-operator"]
+        SJ["SnapshotJob CR<br/>(Kubernetes API server)"]
+
+        subgraph Node["GPU Node"]
+            direction TB
+            AG["sandbox-sr-operator"] -->|"7. pre-check,<br/>VRAM ≤ 5 GB"| P1["Runtime Pod"]
+            P1 -->|"8. cuda-checkpoint<br/>lock + checkpoint<br/>(GPU memory → host RAM)"| P2["GPU detached"]
+            P2 -->|"9. runsc checkpoint"| CKPT["Local checkpoint"]
+        end
+    end
+
+    S3[("S3 Object Storage<br/>airuntime-snapshots bucket")]
+
+    AS -->|"3. patch spec.paused = true"| CR
+    CR -->|"4. watch"| AO
+    AO -->|"5. create"| SJ
+    SJ -->|"6. watch (pinned to node)"| AG
+    CKPT -->|"10. zstd + multipart upload"| S3
+    AG -->|"11. SnapshotJob Ready<br/>(URI, size, sha256, GPU facts)"| SJ
+    SJ -->|"12. watch Ready"| AO
+    AO -->|"13. delete pod + GPU claim,<br/>phase Paused"| CR
+    CR -->|"14. status sync: Paused"| AS
+    AS -->|"15. save build_descriptor,<br/>stop compute billing"| DB
 ```
 
 ---
 
 ### vLLM Pause Flow
 
-Running the standard flow directly on vLLM causes a `TCPStore` connection error on restore due to active distributed communication sockets. To avoid this, vLLM calls `POST /pause` and `POST /sleep` before capture to drain traffic and release kv_cache from GPU memory. Once VRAM drops below the threshold, all remaining pause and resume steps follow the standard flow:
+Pausing vLLM without these steps causes a `TCPStore` connection error on restore due to active distributed communication sockets. To avoid this, vLLM calls `POST /pause` and `POST /sleep` before capture to drain traffic and release kv_cache from GPU memory. Once VRAM drops below the threshold, the remaining pause and resume steps are the same as for any runtime:
 
 1. **Drain Engine:** Calls `POST /pause` to complete in-flight requests and stop new traffic.
 2. **Release KV Cache:** Calls `POST /sleep` to free the KV cache from GPU memory.
@@ -196,13 +203,67 @@ Running the standard flow directly on vLLM causes a `TCPStore` connection error 
 7. **Stream to S3:** Compresses and streams the checkpoint archive to S3.
 8. **Save BuildDescriptor to Snapshot Table:** Records the S3 archive URI, size, sha256, and `build_descriptor` JSON in `airuntime_snapshots`.
 
-On resume, after the standard GPU re-attachment, `POST /wake_up` re-allocates the KV cache and `POST /resume` re-enables request processing.
+On resume, after the GPU is re-attached, `POST /wake_up` re-allocates the KV cache and `POST /resume` re-enables request processing.
+
+#### vLLM Pause Flow Diagram
+
+The control-plane steps are the same as in the pause flow. Only the steps on the GPU
+node change:
+
+```mermaid
+flowchart LR
+    SJ["SnapshotJob CR"] -->|"watch (pinned to node)"| AG["sandbox-sr-operator"]
+
+    subgraph Node["GPU Node"]
+        direction LR
+        AG -->|"1. POST /pause<br/>(drain in-flight requests)"| V["vLLM engine"]
+        V -->|"2. POST /sleep<br/>(free KV cache from GPU)"| TH{"3. VRAM ≤ 5 GB?"}
+        TH -->|"yes"| CU["4. cuda-checkpoint lock<br/>5. cuda-checkpoint checkpoint<br/>(detach GPU)"]
+        CU -->|"6. runsc checkpoint"| CKPT["Local checkpoint"]
+    end
+
+    TH -->|"no"| FAIL["Pause failure flow"]
+    CKPT -->|"7. zstd + multipart upload"| S3[("S3 Object Storage<br/>airuntime-snapshots bucket")]
+    S3 -->|"8. SnapshotJob Ready,<br/>build_descriptor saved"| DONE["Runtime Paused"]
+```
 
 ---
 
-### Standard Resume Flow
+### Pause Failure Flow
 
-When a user triggers Resume (`POST .../airuntimes/{id}/resume`), all workloads follow the same standardized flow:
+If the GPU memory is still above 5 GB after the pre-check (and, for vLLM, after the
+sleep), no checkpoint is taken and the runtime is returned to service:
+
+```mermaid
+flowchart LR
+    subgraph DP["Data Plane (DP - Regional Kubernetes Cluster)"]
+        subgraph Node["GPU Node"]
+            direction TB
+            AG["sandbox-sr-operator"] -->|"1. VRAM > 5 GB"| SKIP["No CUDA checkpoint,<br/>no runsc checkpoint"]
+            SKIP -->|"2. vLLM only:<br/>POST /wake_up, POST /resume"| POD["Runtime Pod<br/>keeps running"]
+        end
+        SJ["SnapshotJob CR<br/>Failed: gpu_memory_exceeds_threshold"]
+        AO["airuntime-operator"]
+        CR["AIRuntime CR"]
+    end
+
+    subgraph CP["Control Plane (CP)"]
+        direction TB
+        AS["airuntime-service"] -->|"7. delete snapshot record"| DB[("airuntime-service DB")]
+        AS -->|"8. show reason:<br/>cannot pause, stop to release GPU"| U["Customer"]
+    end
+
+    AG -->|"3. mark Failed"| SJ
+    SJ -->|"4. watch Failed"| AO
+    AO -->|"5. restore traffic,<br/>phase Running + PauseFailed"| CR
+    CR -->|"6. status sync"| AS
+```
+
+---
+
+### Resume Flow
+
+When a user triggers Resume (`POST .../airuntimes/{id}/resume`), the runtime is restored as follows:
 
 1. **User Request & Validation:**
    The customer calls `POST /api/v1/orgs/{org_id}/projects/{project_id}/airuntimes/{id}/resume`. `airuntime-service` checks permissions, verifies the runtime is in `Paused` phase, and loads the active snapshot record (object storage URI, sha256 checksum, size, and `build_descriptor`).
@@ -239,44 +300,61 @@ When a user triggers Resume (`POST .../airuntimes/{id}/resume`), all workloads f
     - `airuntime-operator` marks the pod Ready, restores serving endpoints, and updates `AIRuntime` phase to `Running` in the API server.
     - `airuntime-service` updates status to `Running`, emits `RESUME` to billing, deletes the snapshot archive from S3, and deletes the snapshot record from the database.
 
-#### Resume Sequence Diagram
+#### Resume Flow Diagram
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    actor U as Customer (console)
-    participant S as airuntime-service
-    participant K as Kubernetes API Server
-    participant O as airuntime-operator
-    participant R as airuntime-reconciler
-    participant C as Checkpoint CSI Driver<br/>(GPU node)
-    participant A as sandbox-sr-operator<br/>(sandbox-snapshot-agent on GPU node)
-    participant B as Object storage<br/>(airuntime-snapshots)
-
-    U->>S: POST .../airuntimes/{id}/resume
-    S->>S: validate, Paused → Resuming, check build_descriptor
-    S->>S: reserve GPU via inventory
-    S->>K: patch AIRuntime (spec.restore = true, snapshot details)
-    S-->>U: 202 Resuming
-    O->>K: watch AIRuntime (spec.restore = true)
-    O->>O: build restore pod: attach GPU claim, gVisor annotation, CSI gate
-    O->>K: submit restore pod
-    R->>K: watch restore pod, schedule onto target GPU node
-    Note over C: Called before runsc creates the container
-    C->>B: download snapshot from S3 onto host path + verify sha256
-    Note over A: Executes restore operations on worker node container
-    A->>A: runsc restore (start container from checkpoint)
-    A->>A: cuda-checkpoint --action restore and unlock
-    opt vLLM Workload
-        A->>A: POST /wake_up and POST /resume
+flowchart LR
+    subgraph CP["Control Plane (CP)"]
+        direction TB
+        U["Customer"] -->|"1. POST /resume"| AS["airuntime-service<br/>validate Paused,<br/>check build_descriptor"]
+        AS -->|"2. reserve matching GPU"| INV["inventory-service"]
+        AS -->|"3. phase Resuming"| DB[("airuntime-service DB")]
     end
-    A->>A: health check passes (200 OK)
-    O->>O: pod ready, restore serving endpoints
-    O->>K: update AIRuntime phase Running
-    S->>K: watch / status sync sees Running
-    S->>S: RESUME to billing, audit
-    S->>B: delete snapshot from S3
-    S->>S: delete snapshot record
+
+    subgraph DP["Data Plane (DP - Regional Kubernetes Cluster)"]
+        CR["AIRuntime CR<br/>(Kubernetes API server)"]
+        AO["airuntime-operator"]
+        RC["airuntime-reconciler"]
+
+        subgraph Node["Target GPU Node"]
+            direction TB
+            CSI["Checkpoint CSI Driver"] -->|"9. checkpoint on host path"| RP["runsc restore<br/>(start container)"]
+            RP -->|"10. cuda-checkpoint<br/>restore + unlock"| AG["sandbox-sr-operator<br/>GPU re-attached"]
+            AG -->|"11. health check 200"| READY["Pod Ready"]
+        end
+    end
+
+    S3[("S3 Object Storage<br/>airuntime-snapshots bucket")]
+
+    AS -->|"4. patch spec.restore<br/>(placement, snapshot URI, sha256)"| CR
+    CR -->|"5. watch"| AO
+    AO -->|"6. restore pod: GPU claim,<br/>restore annotation, CSI gate"| RC
+    RC -->|"7. schedule onto target node"| CSI
+    S3 -->|"8. download + verify sha256"| CSI
+    READY -->|"12. serving endpoints,<br/>phase Running"| CR
+    CR -->|"13. status sync: Running"| AS
+    AS -->|"14. resume billing,<br/>delete snapshot (S3 + record)"| DB
+```
+
+---
+
+### vLLM Resume Flow
+
+The control-plane steps and the checkpoint download are the same as in the resume flow.
+After the GPU is re-attached, the engine is woken before the pod returns to service:
+
+```mermaid
+flowchart LR
+    CSI["Checkpoint CSI Driver<br/>(checkpoint from S3)"] --> RP
+
+    subgraph Node["Target GPU Node"]
+        direction LR
+        RP["1. runsc restore<br/>(start container)"] -->|"2. cuda-checkpoint<br/>restore + unlock"| V["vLLM engine<br/>(asleep)"]
+        V -->|"3. POST /wake_up<br/>(re-allocate KV cache)"| W["vLLM engine<br/>(awake)"]
+        W -->|"4. POST /resume<br/>(accept requests)"| H{"5. health check 200?"}
+    end
+
+    H -->|"yes"| RUN["6. serving endpoints restored,<br/>phase Running"]
 ```
 
 ---
