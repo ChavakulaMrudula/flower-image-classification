@@ -632,38 +632,12 @@ The API accepts the pause request and returns the full AIRuntime, the same respo
   "name": "my-vllm-runtime",
   "region": "as-south-1",
   "project": "prj-7f3k2m9q",
-  "gpuConfigID": "b2c3d4e5-f6a7-8b9c-0d1e-2f3a4b5c6d7e",
-  "planId": "gpu-rtx5090-32g-8cpu-64g-ondemand-1h",
   "templateID": "tpl-vllm",
-  "templateName": "vLLM Inference",
   "gpuCount": 1,
-  "sshKeys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI..."],
   "status": "Pausing",
   "reason": null,
   "createdAt": "2026-11-20T10:30:00Z",
-  "killedAt": null,
-  "storage": {
-    "id": "550e8400-e29b-41d4-a716-446655440000",
-    "type": "persistent",
-    "subType": "network",
-    "name": "my-storage-volume",
-    "sizeGB": 100,
-    "planId": "storage-network-standard-1gb-1h"
-  },
-  "customPorts": [
-    { "name": "vllm-api", "containerPort": 8000, "protocol": "TCP", "serviceType": "External" }
-  ],
-  "udpPortRanges": [],
-  "uiAccess": {
-    "name": "JupyterLab",
-    "directUrl": "http://10.10.10.10:32000",
-    "proxyUrl": "http://test-org-test-project-my-vllm-runtime.httpproxy.ai.neevcloud.com",
-    "password": "jupyter-token-12345"
-  },
-  "sshAccess": {
-    "directCommand": "ssh root@10.99.1.26 -p 30022",
-    "proxyCommand": "ssh test-org-test-project-my-vllm-runtime@sshproxy.ai.neevcloud.com -i ~/.ssh/id_rsa"
-  }
+  ...
 }
 ```
 
@@ -699,38 +673,12 @@ The API accepts the resume request and returns the full AIRuntime, the same resp
   "name": "my-vllm-runtime",
   "region": "as-south-1",
   "project": "prj-7f3k2m9q",
-  "gpuConfigID": "b2c3d4e5-f6a7-8b9c-0d1e-2f3a4b5c6d7e",
-  "planId": "gpu-rtx5090-32g-8cpu-64g-ondemand-1h",
   "templateID": "tpl-vllm",
-  "templateName": "vLLM Inference",
   "gpuCount": 1,
-  "sshKeys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI..."],
   "status": "Resuming",
   "reason": null,
   "createdAt": "2026-11-20T10:30:00Z",
-  "killedAt": null,
-  "storage": {
-    "id": "550e8400-e29b-41d4-a716-446655440000",
-    "type": "persistent",
-    "subType": "network",
-    "name": "my-storage-volume",
-    "sizeGB": 100,
-    "planId": "storage-network-standard-1gb-1h"
-  },
-  "customPorts": [
-    { "name": "vllm-api", "containerPort": 8000, "protocol": "TCP", "serviceType": "External" }
-  ],
-  "udpPortRanges": [],
-  "uiAccess": {
-    "name": "JupyterLab",
-    "directUrl": "http://10.10.10.10:32000",
-    "proxyUrl": "http://test-org-test-project-my-vllm-runtime.httpproxy.ai.neevcloud.com",
-    "password": "jupyter-token-12345"
-  },
-  "sshAccess": {
-    "directCommand": "ssh root@10.99.1.26 -p 30022",
-    "proxyCommand": "ssh test-org-test-project-my-vllm-runtime@sshproxy.ai.neevcloud.com -i ~/.ssh/id_rsa"
-  }
+  ...
 }
 ```
 
