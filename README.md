@@ -245,15 +245,6 @@ Pausing vLLM without these steps causes a `TCPStore` connection error on restore
 7. **Stream to S3:** Compresses and streams the checkpoint archive to S3.
 8. **Save BuildDescriptor to Snapshot Table:** Records the S3 archive URI, size, sha256, and `build_descriptor` JSON in `airuntime_snapshots`.
 
-On resume, after the GPU is re-attached, `POST /wake_up` re-allocates the KV cache and `POST /resume` re-enables request processing:
-```bash
-curl -s -X POST http://<pod-ip>:8000/wake_up
-curl -s -X POST http://<pod-ip>:8000/resume
-```
-
-The control-plane steps are the same as in the pause flow. Only the steps on the GPU
-node change:
-
 ```mermaid
 flowchart LR
     SJ["SnapshotJob CR"] -->|"watch (pinned to node)"| AG["sandbox-sr-operator"]
