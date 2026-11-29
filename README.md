@@ -169,15 +169,13 @@ sequenceDiagram
         O->>K: watch SnapshotJob Ready
         O->>O: delete pod and GPU claim, phase Paused
         O->>K: update AIRuntime phase Paused
-        S->>K: watch / status sync sees Paused
-        S->>S: save build_descriptor to snapshot table
-        S->>S: PAUSE to billing, audit
+        S->>S: save build_descriptor and snapshot loaction,size,sha 256 to snapshot table
+        S->>S: PAUSE to billing
     else GPU VRAM > Threshold (Acknowledge Cannot Pause)
         A->>K: update SnapshotJob Failed (gpu_memory_exceeds_threshold)
         O->>K: watch SnapshotJob Failed
         O->>O: restore serving condition, unpause pod
         O->>K: update AIRuntime phase Running + PauseFailed
-        S->>K: watch / status sync sees Running + PauseFailed
         S->>S: delete snapshot record
         S-->>U: Alert: Active VRAM exceeds threshold - cannot pause, stop to release compute
     end
