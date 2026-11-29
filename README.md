@@ -123,11 +123,8 @@ When a user triggers Pause (`POST .../airuntimes/{id}/pause`), the runtime is pa
 4. **Node Pre-checks & VRAM Threshold Check:**
    `sandbox-sr-operator` (`sandbox-snapshot-agent`) watches the API server, claims the `SnapshotJob` on its worker node, and inspects the container:
    - **If active VRAM > 5 GB (`vramThresholdMB: 5120`):**
-     - Skips the CUDA checkpoint and the `runsc` checkpoint, and marks `SnapshotJob` as `Failed` with reason `gpu_memory_exceeds_threshold`. The container was never frozen, so nothing needs to be unfrozen. For vLLM, the engine is woken again (`POST /wake_up`, then `POST /resume`).
-     - `airuntime-operator` sees `Failed`, restores traffic to the pod, and updates phase to `Running` with a `PauseFailed` condition. The pod and GPU are never released, so the runtime keeps running on the same GPU. It then deletes the failed `SnapshotJob`.
-     - `airuntime-service` sees `Running` with `PauseFailed`. It marks the pending snapshot record `failed` with the reason `gpu_memory_exceeds_threshold` (no S3 object exists for it), and keeps it for audit and support. It sets the runtime's `reason` to explain that the pause was refused because active GPU memory is above 5 GB, and that the user can stop the runtime to release the GPU. Compute billing is unchanged.
-     - The customer already received `202` when the pause started, so the refusal is shown on `GET .../airuntimes/{id}` (status `Running` with this `reason`), not as a `400` on the pause request.
-     - Each pause attempt has its own snapshot ID, and its `SnapshotJob` is named after it (`sj-<snapshot_id>`), so a failed attempt can never be mistaken for a later attempt's `Ready`.
+     - The workload is not touched: no CUDA lock, no checkpoint. `sandbox-sr-operator` marks the `SnapshotJob` `Failed` with reason `gpu_memory_exceeds_threshold`.
+     - `airuntime-operator` sets the phase back to `Running`. `airuntime-service` sets `spec.paused = false`, marks the snapshot record `failed`, and shows the reason on the runtime, advising the user to stop it if they want to release the GPU.
    - **If active VRAM ≤ 5 GB:**
      - The operator continues with container capture.
 5. **Lock CUDA Execution (`cuda-checkpoint --action lock`):**
