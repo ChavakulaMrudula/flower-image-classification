@@ -331,23 +331,23 @@ flowchart LR
             AG["sandbox-sr-operator"]
             C5["VRAM check: > 5 GB"]
             C6["No CUDA lock,<br/>no checkpoint<br/>(vLLM: /wake_up, /resume)"]
-            AG -->|"5"| C5
-            C5 -->|"5"| C6
+            AG -->|"7"| C5
+            C5 -->|"8"| C6
         end
     end
 
     U -->|"1. POST /pause"| AS
-    AS -->|"1. validate Running,<br/>create snapshot record,<br/>phase Pausing"| DB
-    AS -->|"2. patch spec.paused = true<br/>(returns 202 Pausing)"| CR
-    CR -->|"3. operator watches,<br/>sees spec.paused"| AO
-    AO -->|"3. create SnapshotJob<br/>(stored in API server)"| SJ
-    SJ -->|"4. agent watches,<br/>claims job for its node"| AG
-    AG -->|"6. update SnapshotJob Failed<br/>(gpu_memory_exceeds_threshold)"| SJ
-    SJ -->|"7. operator sees Failed"| AO
-    AO -->|"7. phase Running + PauseFailed,<br/>pod and GPU kept"| CR
-    CR -->|"8. status sync: Running"| AS
-    AS -->|"8. patch spec.paused = false"| CR
-    AS -->|"8. mark snapshot record failed<br/>(failure_reason)"| DB
+    AS -->|"2. validate Running,<br/>create snapshot record,<br/>phase Pausing"| DB
+    AS -->|"3. patch spec.paused = true<br/>(returns 202 Pausing)"| CR
+    CR -->|"4. operator watches,<br/>sees spec.paused"| AO
+    AO -->|"5. create SnapshotJob<br/>(stored in API server)"| SJ
+    SJ -->|"6. agent watches,<br/>claims job for its node"| AG
+    AG -->|"9. update SnapshotJob Failed<br/>(gpu_memory_exceeds_threshold)"| SJ
+    SJ -->|"10. operator sees Failed"| AO
+    AO -->|"11. phase Running + PauseFailed,<br/>pod and GPU kept"| CR
+    CR -->|"12. status sync: Running"| AS
+    AS -->|"13. patch spec.paused = false"| CR
+    AS -->|"14. mark snapshot record failed<br/>(failure_reason)"| DB
 ```
 
 #### Pause Sequence Diagram
