@@ -68,16 +68,9 @@ the request and records it, then writes the desired state to the AIRuntime CR in
 Kubernetes API server of the region's data-plane cluster. From there, each component
 watches for a change, acts on it, and writes its result back to the API server.
 
-**How `airuntime-service` reaches the AIRuntime CR.** At startup, `airuntime-service`
-builds one Kubernetes client per region, from that region's kubeconfig Secret
-(`kubeconfig-<region>` in the `neevai-system` namespace of the control-plane cluster).
-On a pause or resume it:
-
-1. picks the client for the runtime's region, read from the runtime's database row;
-2. reads the AIRuntime CR from that cluster's API server: the CR is named after the
-   runtime, in the namespace built from the runtime's organization and project;
-3. changes `spec.paused` or `spec.restore` on a copy, and sends a merge patch with only
-   that change back to the same API server.
+**Where the AIRuntime CR is.** The CR lives in the Kubernetes API server of the
+runtime's region. `airuntime-service` patches it there directly, through its client for
+that region's cluster.
 
 ```mermaid
 flowchart LR
@@ -98,9 +91,7 @@ flowchart LR
 
         P2 --> K1
         R4 --> K1
-        K1["Pick the region's<br/>cluster client<br/>(kubeconfig Secret)"] --> K2["GET AIRuntime CR<br/>(name = runtime,<br/>namespace = org + project)"]
-        K2 --> K3["Merge patch:<br/>spec.paused = true<br/>or spec.restore"]
-        K3 --> RET["Return 202<br/>Pausing / Resuming"]
+        K1["Patch AIRuntime CR in the<br/>region's Kubernetes API server:<br/>spec.paused = true / spec.restore"] --> RET["Return 202<br/>Pausing / Resuming"]
 
         SYNC["Status sync:<br/>Paused → save snapshot, stop billing<br/>Running → resume billing, delete snapshot"]
     end
@@ -128,8 +119,7 @@ flowchart LR
 
     S3[("Object storage<br/>airuntime-snapshots")]
 
-    K2 -.->|"read"| CR
-    K3 -->|"patch"| CR
+    K1 -->|"patch"| CR
     AG -->|"upload"| S3
     S3 -->|"download"| CSI
     AO -->|"phase Paused / Running"| SYNC
