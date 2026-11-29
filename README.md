@@ -128,11 +128,31 @@ When a user triggers Pause (`POST .../airuntimes/{id}/pause`), the runtime is pa
    - **If active VRAM ≤ 5 GB:**
      - The operator continues with container capture.
 5. **Lock CUDA Execution (`cuda-checkpoint --action lock`):**
-   `sandbox-sr-operator` invokes `cuda-checkpoint --action lock` to pause active CUDA execution threads on the container.
+   `sandbox-sr-operator` invokes `cuda-checkpoint --action lock` to pause active CUDA execution threads on the container. It first lists the container's processes, then locks each process that holds a CUDA context:
+   ```bash
+   # list the processes in the container
+   runsc --root /run/containerd/runsc/k8s.io ps <container-id>
+
+   # lock each CUDA process
+   runsc --root /run/containerd/runsc/k8s.io exec <container-id> \
+     /var/lib/cuda-checkpoint/cuda-checkpoint --action lock --pid <cuda-pid>
+   ```
 6. **CUDA Checkpoint & Detach (`--action checkpoint`):**
-   Executes `cuda-checkpoint --action checkpoint`, which copies active GPU memory into host CPU RAM, closes open `/dev/nvidia*` driver handles, and safely detaches the physical GPU.
+   Executes `cuda-checkpoint --action checkpoint`, which copies active GPU memory into host CPU RAM, closes open `/dev/nvidia*` driver handles, and safely detaches the physical GPU. It runs once for each locked CUDA process:
+   ```bash
+   runsc --root /run/containerd/runsc/k8s.io exec <container-id> \
+     /var/lib/cuda-checkpoint/cuda-checkpoint --action checkpoint --pid <cuda-pid>
+   ```
 7. **runsc Checkpoint:**
-   Executes `runsc checkpoint` to dump the container CPU state and memory (including the copied GPU context in host RAM) to the node's local disk.
+   Executes `runsc checkpoint` to dump the container CPU state and memory (including the copied GPU context in host RAM) to the node's local disk:
+   ```bash
+   runsc --root /run/containerd/runsc/k8s.io checkpoint \
+     --image-path=/var/lib/neev-checkpoint-scratch/<snapshot-id>/checkpoint \
+     --direct \
+     --exclude-committed-zero-pages \
+     --leave-running \
+     <container-id>
+   ```
 8. **Stream to S3 & SnapshotJob Ready:**
    Compresses snapshot files with `zstd` and streams directly to S3 bucket `airuntime-snapshots`. Updates `SnapshotJob` as `Ready` in the Kubernetes API Server with location, size, sha256 checksum, and GPU hardware facts.
 9. **Pod Deletion, Database Record & Teardown:**
@@ -183,15 +203,41 @@ flowchart LR
 Pausing vLLM without these steps causes a `TCPStore` connection error on restore due to active distributed communication sockets. To avoid this, vLLM calls `POST /pause` and `POST /sleep` before capture to drain traffic and release kv_cache from GPU memory. Once VRAM drops below the threshold, the remaining pause and resume steps are the same as for any runtime:
 
 1. **Drain Engine:** Calls `POST /pause` to complete in-flight requests and stop new traffic.
+   ```bash
+   curl -s -X POST http://<pod-ip>:8000/pause
+   ```
 2. **Release KV Cache:** Calls `POST /sleep` to free the KV cache from GPU memory.
+   ```bash
+   curl -s -X POST http://<pod-ip>:8000/sleep
+   ```
 3. **Threshold Check:** Confirms that active GPU VRAM is below the threshold.
 4. **CUDA Lock (`--action lock`):** Runs `cuda-checkpoint --action lock` to pause CUDA execution.
+   ```bash
+   runsc --root /run/containerd/runsc/k8s.io exec <container-id> \
+     /var/lib/cuda-checkpoint/cuda-checkpoint --action lock --pid <cuda-pid>
+   ```
 5. **CUDA Checkpoint & Detach (`--action checkpoint`):** Runs `cuda-checkpoint --action checkpoint`, copying remaining GPU context into host CPU RAM and safely detaching `/dev/nvidia*` device handles.
+   ```bash
+   runsc --root /run/containerd/runsc/k8s.io exec <container-id> \
+     /var/lib/cuda-checkpoint/cuda-checkpoint --action checkpoint --pid <cuda-pid>
+   ```
 6. **runsc Checkpoint:** Captures the container snapshot via `runsc checkpoint`.
+   ```bash
+   runsc --root /run/containerd/runsc/k8s.io checkpoint \
+     --image-path=/var/lib/neev-checkpoint-scratch/<snapshot-id>/checkpoint \
+     --direct \
+     --exclude-committed-zero-pages \
+     --leave-running \
+     <container-id>
+   ```
 7. **Stream to S3:** Compresses and streams the checkpoint archive to S3.
 8. **Save BuildDescriptor to Snapshot Table:** Records the S3 archive URI, size, sha256, and `build_descriptor` JSON in `airuntime_snapshots`.
 
-On resume, after the GPU is re-attached, `POST /wake_up` re-allocates the KV cache and `POST /resume` re-enables request processing.
+On resume, after the GPU is re-attached, `POST /wake_up` re-allocates the KV cache and `POST /resume` re-enables request processing:
+```bash
+curl -s -X POST http://<pod-ip>:8000/wake_up
+curl -s -X POST http://<pod-ip>:8000/resume
+```
 
 #### vLLM Pause Flow Diagram
 
