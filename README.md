@@ -142,7 +142,7 @@ For a runtime to support pause and resume, it must meet the following core requi
      /var/lib/cuda-checkpoint/cuda-checkpoint --action checkpoint --pid <cuda-pid>
    ```
 7. **runsc Checkpoint:**
-   Executes `runsc checkpoint` to dump the container CPU state and memory (including the copied GPU context in CPU RAM) to the node's local disk:
+   Executes `runsc checkpoint` to dump the container CPU state and memory to the node's local disk:
    ```bash
    runsc --root /run/containerd/runsc/k8s.io checkpoint \
      --image-path=/var/lib/neev-checkpoint-scratch/<snapshot-id>/checkpoint \
