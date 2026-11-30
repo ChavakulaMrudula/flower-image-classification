@@ -112,6 +112,8 @@ For a runtime to support pause and resume, it must meet the following core requi
 
 #### 1. Pause
 
+When a user triggers Pause (`POST .../airuntimes/{id}/pause`), the runtime is paused as follows:
+
 1. **User Request & Validation:**
    The customer calls `/pause`. `airuntime-service` checks permissions, verifies the runtime is in `Running` phase, creates a snapshot record with status `pending` in the database, and transitions runtime phase to `Pausing`.
 2. **Spec Patch via Kubernetes API Server:**
@@ -142,7 +144,7 @@ For a runtime to support pause and resume, it must meet the following core requi
      /var/lib/cuda-checkpoint/cuda-checkpoint --action checkpoint --pid <cuda-pid>
    ```
 7. **runsc Checkpoint:**
-   Executes `runsc checkpoint` to dump the container CPU state and memory to the node's local disk:
+   Executes `runsc checkpoint` to dump the container CPU state and memory (including the copied GPU context in CPU RAM) to the node's local disk:
    ```bash
    runsc --root /run/containerd/runsc/k8s.io checkpoint \
      --image-path=/var/lib/neev-checkpoint-scratch/<snapshot-id>/checkpoint \
@@ -564,23 +566,58 @@ Initiates the pause operation for a running AIRuntime.
 POST /api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes/{airuntime_id}/pause
 ```
 
-**Success Response**
+**Immediate Response `(202 Accepted)`**
 
-<badge color="success">202 Accepted</badge>
+Returned immediately after `airuntime-service` patches `spec.paused = true` and kicks off the background snapshot job:
 
-The API accepts the pause request and returns the full AIRuntime, the same response as `GET .../airuntimes/{airuntime_id}` (as stop and start do today), with `status` set to `Pausing`. Snapshot creation continues asynchronously.
-
-```json
+``` json
 {
   "id": "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
   "name": "my-vllm-runtime",
   "region": "as-south-1",
   "project": "prj-7f3k2m9q",
   "templateID": "tpl-vllm",
+  "templateName": "vLLM Inference Server",
+  "gpuConfigID": "gpu-cfg-rtx5090-32gb",
+  "planId": "gpu-rtx5090-on-demand",
   "gpuCount": 1,
   "status": "Pausing",
   "reason": null,
-  "createdAt": "2026-11-20T10:30:00Z",
+  "ports": [
+    {
+      "port": 8000,
+      "protocol": "TCP",
+      "exposureType": "Public"
+    }
+  ],
+  ...
+}
+```
+
+**Once Pause Completes (GET .../airuntimes/{id} -> 200 OK)**
+
+After the snapshot is uploaded to S3, the pod is deleted and the GPU is freed:
+
+``` json
+{
+  "id": "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
+  "name": "my-vllm-runtime",
+  "region": "as-south-1",
+  "project": "prj-7f3k2m9q",
+  "templateID": "tpl-vllm",
+  "templateName": "vLLM Inference Server",
+  "gpuConfigID": "gpu-cfg-rtx5090-32gb",
+  "planId": "gpu-rtx5090-on-demand",
+  "gpuCount": 1,
+  "status": "Paused",
+  "reason": null,
+  "ports": [
+    {
+      "port": 8000,
+      "protocol": "TCP",
+      "exposureType": "Public"
+    }
+  ],
   ...
 }
 ```
@@ -618,24 +655,75 @@ Initiates the resume operation for a paused AIRuntime.
 POST /api/v1beta1/orgs/{org_id}/projects/{project_id}/airuntimes/{airuntime_id}/resume
 ```
 
-**Success Response**
+**Immediate Response `(202 Accepted)`**
 
-<badge color="success">202 Accepted</badge>
-
-The API accepts the resume request and returns the full AIRuntime, the same response as `GET .../airuntimes/{airuntime_id}` (as stop and start do today), with `status` set to `Resuming`. The snapshot is restored asynchronously.
+Returned immediately after a matching GPU is reserved and the restore pod is submitted to the cluster:
 
 ```json
+{
+  {
+  "id": "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
+  "name": "my-vllm-runtime",
+  "region": "as-south-1",
+  "project": "prj-7f3k2m9q",
+  "templateID": "tpl-vllm",
+  "templateName": "vLLM Inference Server",
+  "gpuConfigID": "gpu-cfg-rtx5090-32gb",
+  "planId": "gpu-rtx5090-on-demand",
+  "gpuCount": 1,
+  "status": "Resuming",
+  "reason": null,
+  "ports": [
+    {
+      "port": 8000,
+      "protocol": "TCP",
+      "exposureType": "Public"
+    }
+  ],
+  ...
+}
+}
+```
+**Once Resume Completes `(GET .../airuntimes/{id} -> 200 OK)`**
+
+After the snapshot is restored by runsc, the GPU is re-attached, and vLLM passes health checks:
+
+``` json
 {
   "id": "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
   "name": "my-vllm-runtime",
   "region": "as-south-1",
   "project": "prj-7f3k2m9q",
   "templateID": "tpl-vllm",
+  "templateName": "vLLM Inference Server",
+  "gpuConfigID": "gpu-cfg-rtx5090-32gb",
+  "planId": "gpu-rtx5090-on-demand",
   "gpuCount": 1,
-  "status": "Resuming",
+  "status": "Running",
   "reason": null,
+  "ports": [
+    {
+      "port": 8000,
+      "protocol": "TCP",
+      "exposureType": "Public"
+    }
+  ],
+  "storage": {
+    "type": "persistent-network",
+    "capacityGb": 100,
+    "volumeId": "vol-cephfs-7f3k2m9q"
+  },
+  "ipAddress": "10.244.3.42",
+  "uiAccess": {
+    "url": "https://my-vllm-runtime.prj-7f3k2m9q.neevcloud.ai"
+  },
+  "sshAccess": {
+    "host": "ssh.as-south-1.neevcloud.ai",
+    "port": 30255,
+    "username": "root"
+  },
   "createdAt": "2026-11-20T10:30:00Z",
-  ...
+  "updatedAt": "2026-11-30T08:55:28Z"
 }
 ```
 
@@ -660,6 +748,7 @@ Snapshot records are tracked in `airuntime_snapshots`. One record is created for
 CREATE TABLE airuntime_snapshots (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     airuntime_id UUID NOT NULL REFERENCES airuntimes(id) ON DELETE CASCADE,
+    name VARCHAR(255) NOT NULL,          
     status VARCHAR(16) NOT NULL,          -- pending, ready, failed
     failure_reason VARCHAR(64),           -- e.g. gpu_memory_exceeds_threshold, resume_failed
     storage_uri TEXT,                     -- set when ready
@@ -678,13 +767,13 @@ CREATE INDEX idx_airuntime_snapshots_airuntime_id ON airuntime_snapshots(airunti
 
 **Example: how one snapshot record is filled**
 
-| Request / event | id | airuntime_id | status | failure_reason | storage_uri | size_bytes | sha256 | build_descriptor | created_at | updated_at |
-|---|---|---|---|---|---|---|---|---|---|---|
-| `POST /pause` accepted | `9f1c...` | `a1b2...` | `pending` | `NULL` | `NULL` | `NULL` | `NULL` | `NULL` | `10:00` | `10:00` |
-| Pause succeeded | `9f1c...` | `a1b2...` | `ready` | `NULL` | `s3://airuntime-snapshots/.../sj-9f1c.tar.zst` | `4294967296` | `3a7bd3e2...` | `{"gpuModel": "RTX 5090", ...}` | `10:00` | `10:02` |
-| Pause failed (VRAM > 5 GB) | `9f1c...` | `a1b2...` | `failed` | `gpu_memory_exceeds_threshold` | `NULL` | `NULL` | `NULL` | `NULL` | `10:00` | `10:01` |
-| Resume failed | `9f1c...` | `a1b2...` | `ready` | `resume_failed` | `s3://airuntime-snapshots/.../sj-9f1c.tar.zst` | `4294967296` | `3a7bd3e2...` | `{"gpuModel": "RTX 5090", ...}` | `10:00` | `12:05` |
-| Resume succeeded | record deleted | | | | | | | | | |
+| Request / event | id | airuntime_id | name | status | failure_reason | storage_uri | size_bytes | sha256 | build_descriptor | created_at | updated_at |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| `POST /pause` accepted | `9f1c...` | `a1b2...` | `snap-my-vllm-runtime-pause` | `pending` | `NULL` | `NULL` | `NULL` | `NULL` | `NULL` | `10:00` | `10:00` |
+| Pause succeeded | `9f1c...` | `a1b2...` | `snap-my-vllm-runtime-pause` | `ready` | `NULL` | `s3://airuntime-snapshots/.../sj-9f1c.tar.zst` | `4294967296` | `3a7bd3e2...` | `{"gpuModel": "RTX 5090", ...}` | `10:00` | `10:02` |
+| Pause failed (VRAM > 5 GB) | `9f1c...` | `a1b2...` | `snap-my-vllm-runtime-pause` | `failed` | `gpu_memory_exceeds_threshold` | `NULL` | `NULL` | `NULL` | `NULL` | `10:00` | `10:01` |
+| Resume failed | `9f1c...` | `a1b2...` | `snap-my-vllm-runtime-pause` | `ready` | `resume_failed` | `s3://airuntime-snapshots/.../sj-9f1c.tar.zst` | `4294967296` | `3a7bd3e2...` | `{"gpuModel": "RTX 5090", ...}` | `10:00` | `12:05` |
+| Resume succeeded | record deleted | | | | | | | | | | |
 
 A pause ends as either `ready` or `failed`, never both. A `ready` record is deleted only after a successful resume.
 - **Automatic Cleanup (`ON DELETE CASCADE`):** If the customer deletes the AIRuntime, all associated snapshots are automatically pruned.
