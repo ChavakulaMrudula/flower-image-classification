@@ -112,8 +112,6 @@ For a runtime to support pause and resume, it must meet the following core requi
 
 #### 1. Pause
 
-When a user triggers Pause (`POST .../airuntimes/{id}/pause`), the runtime is paused as follows:
-
 1. **User Request & Validation:**
    The customer calls `/pause`. `airuntime-service` checks permissions, verifies the runtime is in `Running` phase, creates a snapshot record with status `pending` in the database, and transitions runtime phase to `Pausing`.
 2. **Spec Patch via Kubernetes API Server:**
