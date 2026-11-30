@@ -714,6 +714,20 @@ Billing follows strict event ordering:
 
 ---
 
+### Infrastructure Changes
+
+The infrastructure requirements needed on GPU nodes running pausable runtimes:
+
+1. **Configure `runsc` with:**
+   - `nvproxy = "true"
+      - `overlay2 = "root:self"
+2. **NVIDIA `cuda-checkpoint` Tooling:**
+   - Install NVIDIA `cuda-checkpoint` on each node (`/opt/cuda-checkpoint/`) and mount it into runtime pods to freeze CUDA kernels and detach/re-attach GPU memory.
+3. **GPU Device Bind Mount:**
+   - The GPU Operator creates the GPU device files under `/run/nvidia/driver/dev`, but `runsc` looks for them in host `/dev`. Bind-mount `/run/nvidia/driver/dev/nvidia*` to host `/dev/nvidia*` on each GPU node so the sandbox can access the GPU.
+
+---
+
 ### Security and Tenancy
 
 - **Encryption:** Snapshots are encrypted at rest (S3 SSE) and in transit (TLS).
@@ -750,7 +764,7 @@ Billing follows strict event ordering:
 1. **Unload Models / Release VRAM:**
    - *Triton:* `POST /v2/repository/models/<model>/unload` drops model weights and KV cache from GPU VRAM.
    - *vLLM:* `POST /pause` drains traffic, followed by `POST /sleep?level=2` to discard weights and KV cache.
-2. **Freeze Container:** Halts all container processes to prevent filesystem and memory drift.
+2. **Suspend Container Processes:** Halts active container threads to prevent filesystem and memory drift.
 3. **CUDA Detach:** Runs `cuda-checkpoint` to safely detach `/dev/nvidia*` device handles.
 4. **runsc Checkpoint:** Captures the lightweight process memory snapshot (~124 MB).
 5. **Stream to S3:** Compresses and uploads the snapshot archive to the `airuntime-snapshots` bucket.
@@ -766,23 +780,22 @@ Billing follows strict event ordering:
 
 ---
 
-#### 2. Model Catalog Hydration from S3 (`validated-models`) with Node Cache
+#### 2. Re-downloading Models from Central S3 Storage (`validated-models`)
 
-- **Overview:** Model weights are completely excluded from the snapshot archive. During pause, the system validates that weights originate from the central `validated-models` S3 bucket, records the model ID and weight hash, and re-hydrates weights from S3 into a local node cache upon resume.
-- **Snapshot Size:** **< 500 MB** lightweight snapshot.
+- **How it works:** Model weights are already present in the platform's central S3 model library (`validated-models`), so there is no need to duplicate heavy model files (15–20 GB) into the snapshot. The snapshot saves only the lightweight running process.
+  - **On Pause:** The model is cleared from GPU memory, and the system simply records the Model Name and Version ID.
+  - **On Resume:** The container restores in ~2 seconds, then reloads the model weights back into GPU memory.
+- **Snapshot Size:** **< 500 MB** (captures in ~2 seconds).
 
 **Pause Steps:**
-1. **Catalog Verification:** Confirms model exists in `validated-models` and records model ID, revision, and sha256 weight hash in `BuildDescriptor`.
-2. **Release VRAM:** Calls `/pause` and `/sleep?level=2` (or Triton `/unload`) to clear weights and KV cache from GPU memory.
-3. **Freeze & CUDA Detach:** Halts container processes and executes `cuda-checkpoint` to release GPU device handles.
-4. **runsc Checkpoint:** Captures lightweight CPU process snapshot.
-5. **Stream to S3:** Uploads the compressed snapshot to `airuntime-snapshots`.
+1. **Clear GPU Memory & Detach:** Unload model weights and KV cache from GPU memory via application APIs (Triton `/unload` or vLLM `/pause` + `/sleep`), and safely detach the physical GPU using `cuda-checkpoint`.
+2. **Save Lightweight Snapshot (< 500 MB) & Upload to S3:** Run `runsc checkpoint` to capture only the active process memory (< 500 MB) skipping empty zero pages, compress it with `zstd`, and upload it directly to S3.
 
 **Resume Steps:**
-1. **Compatibility & Weight Check:** Confirms the recorded model revision is still available in the catalog.
-2. **Prefer Cached Node:** Schedules pod onto a GPU node whose local cache already holds the model revision. If unavailable, downloads the 15 GB model from `validated-models` into the node cache.
-3. **runsc Restore & CUDA Attachment:** Restores container from S3 snapshot and attaches new GPU.
-4. **Reload Weights:** Injects weights from the local node cache into GPU memory and resumes the engine.
+1. **Check Local Node Cache (Download from S3 if Missing):** Check if model weights already exist in the GPU node's local disk cache. If not present, download the model weights from the central S3 bucket into the node's local cache.
+2. **Restore Container & Attach GPU:** Restore the container process state on the target GPU node from the small snapshot, and re-attach the newly allocated physical GPU.
+3. **Reload Model into GPU:** Load model weights from the node's local disk cache directly into GPU memory via application APIs (Triton `/load` or vLLM `/wake_up`).
+4. **Resume Serving Traffic:** Verify the model is ready and resume processing user inference requests.
 
 ---
 
@@ -806,4 +819,3 @@ Billing follows strict event ordering:
 |---|---|---|
 | **Full Memory + CUDA Checkpoint (`runsc` + `cuda-checkpoint`)** | Running `cuda-checkpoint` and `runsc checkpoint` on active GPU workloads to capture CPU memory and full GPU VRAM without offloading. | - With real models, capturing full VRAM produces massive snapshots (19 GB+).<br/>- At current ~40 MB/s upload speeds, uploading 19 GB takes 14+ minutes, creating an impractical pause delay. Capped at 5 GB threshold for v1. |
 | **External KV Cache Offload (LMCache / Redis)** | Offloading KV cache to an external regional Redis cluster. | - Requires managing external Redis clusters across all cloud regions; reserved for `aimodel` serving-level cache sharing. |
-| **Node-Local Storage with Same-Node Restore** | Storing model weights and snapshot files exclusively on the worker node's local NVMe scratch disk, aiming for fast local restore without network downloads. | - **Strict Node Pinning:** The workload is locked to that specific worker node. If that node's GPU is occupied by another customer when resuming, the runtime is blocked and cannot resume.<br/>- **Data Loss on Node Reboot:** Local scratch disk is ephemeral. If the node reboots, terminates, or undergoes maintenance, all cached files are wiped and permanently lost.<br/>- **Local Disk Exhaustion:** Storing multiple 15 GB+ model files on worker nodes quickly exhausts local NVMe disk space, triggering Kubernetes disk-pressure evictions. |
