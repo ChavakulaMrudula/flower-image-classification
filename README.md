@@ -5,7 +5,7 @@
 | **Environment** | Dev Cluster (`gpu-gvisor-poc`) |
 | **Runtime** | `runsc-root-self` (`runsc-20261109`) |
 | **Target Nodes** | `stg-nc-workload1-worker-4` (RTX PRO 6000 Blackwell 96 GB), `stg-nc-workload1-worker-3` (RTX 5090 32 GB) |
-| **Status** | PoC Test Plan & Runbook (Ready for Live Execution) |
+| **Status** | Active PoC — Operator (`SnapshotJob`) & CSI Gate (`checkpoint.csi.neev.io`) Live Execution |
 
 ---
 
@@ -19,65 +19,104 @@ This PoC evaluates taking a **Filesystem-Only (RootFS) snapshot** under gVisor (
 
 ## 2. How We Tested (Steps)
 
-1. **Deploy GPU Workload:**
-   Deploy the GPU pod under `runsc-root-self` (with CephFS PVC mounted at `/workspace`) and wait until it is running and ready.
+1. **Deploy the workload on the source GPU**
 
-2. **Install Binaries/Packages & Write Test Files to RootFS:**
-   Install any packages or binaries (such as Python `pip`, Node.js, or `apt` tools) and write test files into RootFS (`/opt/marker`) and `/workspace` (CephFS PVC):
-   ```bash
-   kubectl exec -n gpu-gvisor-poc <source-pod> -- bash -c '
-     echo "rootfs-ok" > /opt/marker && echo "pvc-ok" > /workspace/pvc_marker.txt
-     apt-get update -qq && apt-get install -y -qq nodejs npm jq
-     pip install --no-cache-dir -q cowsay
-   '
-   ```
+Deploy a GPU workload under the gVisor runtime (`runsc-root-self`) with CephFS mounted at `/workspace` and wait until it is running.
 
-3. **Capture RootFS Snapshot Locally:**
-   Capture only the container's writable RootFS layer (`/`) to a local path (`/tmp/fs-ckpt`) on the node without capturing CPU RAM or GPU memory:
-   ```bash
-   CONTAINER_ID=$(crictl ps --name=<container-name> -s Running -q | head -n1)
-   /opt/runsc-20261109/runsc --root /run/containerd/runsc/k8s.io fscheckpoint \
-     --image-path=/tmp/fs-ckpt --path=/ --direct --leave-running "$CONTAINER_ID"
-   du -sh /tmp/fs-ckpt
-   ```
+2. **Install packages and write test files into RootFS (`/`) and CephFS (`/workspace`)**
 
-4. **Delete Source Pod & Release GPU:**
-   Delete the source pod to free the physical GPU:
-   ```bash
-   kubectl delete pod <source-pod> -n gpu-gvisor-poc --force --grace-period=0
-   ```
+Create marker files in RootFS and `/workspace`, and install a test package (`jq`) into the container's RootFS layer:
 
-5. **Deploy Restored Pod:**
-   Deploy the restored pod pointing to the local RootFS snapshot path via `dev.gvisor.internal.restore.fs-image-path`:
-   ```yaml
-   metadata:
-     annotations:
-       dev.gvisor.internal.restore.fs-image-path: /tmp/fs-ckpt
-   ```
+```bash
+kubectl exec -n gpu-gvisor-poc <source-pod> -- bash -c '
+  echo "rootfs-ok" > /root/test_rootfs.txt
+  echo "pvc-ok" > /workspace/test_pvc.txt
+  apt-get update -qq && apt-get install -y -qq jq
+'
+```
 
-6. **Verify Preserved Environment & GPU Workload:**
-   Confirm that all installed binaries/packages (`node`, `jq`, `cowsay`), `/opt/marker`, `/workspace/pvc_marker.txt`, and GPU execution work immediately without reinstalling anything:
-   ```bash
-   kubectl exec -n gpu-gvisor-poc <restore-pod> -- bash -c '
-     cat /opt/marker /workspace/pvc_marker.txt && node -v && jq --version && python3 -c "import cowsay, torch; print(torch.cuda.is_available())"
-   '
-   ```
+3. **Capture the filesystem-only snapshot (`SnapshotJob`)**
+
+Create a `SnapshotJob` with `snapshotType: filesystem`. `sandbox-snapshot-agent` captures `/` and `/workspace` using `runsc fscheckpoint` (without capturing CPU RAM or GPU VRAM), compresses the archive to `.tar.zst`, and uploads it to S3:
+
+```bash
+cat << 'EOF' | kubectl apply -f -
+apiVersion: sandbox.neevcloud.com/v1alpha1
+kind: SnapshotJob
+metadata:
+  name: <snapshot-job-name>
+  namespace: gpu-gvisor-poc
+spec:
+  sandboxRef: <source-pod>
+  mode: snapshot
+  snapshotType: filesystem
+  sandboxID: <sandbox-id>
+EOF
+
+kubectl wait --for=jsonpath='{.status.phase}'=Ready snapshotjob/<snapshot-job-name> -n gpu-gvisor-poc --timeout=180s
+```
+
+4. **Terminate the source pod and release the GPU**
+
+Delete the source pod to release the physical GPU and discard its ephemeral RootFS:
+
+```bash
+kubectl delete pod <source-pod> -n gpu-gvisor-poc --force --grace-period=0
+```
+
+5. **Deploy the restored pod**
+
+Deploy the restored pod using the `storageURI` and `sha256` from the completed `SnapshotJob`, by adding the restore annotation and CSI gate volume (`checkpoint.csi.neev.io`):
+
+```yaml
+# Pod annotation
+metadata:
+  annotations:
+    dev.gvisor.internal.restore.fs-image-path: /var/lib/neev-checkpoint-scratch/gpu-gvisor-poc/<snapshot-job-name>/checkpoint
+```
+
+```yaml
+# CSI gate volume & mount
+volumeMounts:
+  - name: ckpt-gate
+    mountPath: /var/run/neev-checkpoint-gate
+    readOnly: true
+volumes:
+  - name: ckpt-gate
+    csi:
+      driver: checkpoint.csi.neev.io
+      volumeAttributes:
+        objectRef: <status.storageURI>
+        sha256: <status.sha256>
+```
+
+6. **Check restored pod status and verify RootFS state**
+
+Wait for the restored pod to become ready and verify its status:
+
+```bash
+kubectl wait --for=condition=Ready pod/<restore-pod> -n gpu-gvisor-poc --timeout=180s
+kubectl get pod <restore-pod> -n gpu-gvisor-poc -o wide
+```
+
+Once the pod is ready,verify that the RootFS marker file, installed package (`jq`), and `/workspace` CephFS file are restored:
+
+```bash
+kubectl exec -n gpu-gvisor-poc <restore-pod> -- bash -c '
+  cat /root/test_rootfs.txt /workspace/test_pvc.txt && jq --version
+'
+```
 
 ---
 
 ## 3. PoC Results Table
 
-| # | Template (`id`) | Cold Start Time | Checkpoint Size | Checkpoint Time | Restore Time | Preserved on Resume | Lost / Restarted on Resume | Cross-Node | Result |
-|---:|---|---:|---:|---:|---:|---|---|:---:|---|
-| 1 | **Pytorch Ubuntu 24.04** (`tpl-pytorch-ubuntu-24-04`) | *TBD* | 780 MiB | 0.69 s (689 ms) | 16.02 s Pod Ready / 73.19 s to Step 1 | RootFS (`/root/test.txt`, `/opt/rootfs_marker.txt`, `/opt/train_lora.py`, `jq`, `tree`, `htop`, `cowsay`, `peft`, `transformers`, `datasets`, `accelerate`) + CephFS PVC (`/workspace`) | Running training process, CPU RAM, GPU VRAM tensors (14,731.9 MiB restarted cleanly from Step 1) | *TBD* | **PASS (Same-Node)** |
-| 2 | **TensorFlow CUDA 12.9** (`tpl-tensorflow-cuda-12-9`) | *TBD* | *TBD* | *TBD* | *TBD* | RootFS (`pip` packages, binaries, configs) + CephFS PVC (`/workspace`) | Running TF session, CPU RAM, GPU VRAM state | *TBD* | *Pending Run* |
-| 3 | **vLLM Inference** (`tpl-vllm`) | *TBD* | *TBD* | *TBD* | *TBD* | RootFS (installed binaries, `pip`/`apt`/Node.js packages, `/opt/marker`) + CephFS PVC (`/workspace`) | Running `vllm` process, CPU RAM, GPU VRAM weights, KV cache | *TBD* | *Pending Run* |
-| 4 | **Triton Inference Server** (`tpl-triton-server-vllm`) | *TBD* | *TBD* | *TBD* | *TBD* | RootFS (installed packages, binaries, configs) + CephFS PVC (`/workspace`) | Running Triton server, CPU RAM, GPU VRAM models | *TBD* | *Pending Run* |
-| 5 | **ComfyUI** (`tpl-comfyui`) | *TBD* | *TBD* | *TBD* | *TBD* | RootFS (custom nodes, `pip` packages, `/opt/marker`) + CephFS PVC (`/workspace`) | Running ComfyUI server, CPU RAM, GPU VRAM models | *TBD* | *Pending Run* |
-| 6 | **H2O LLM Studio** (`tpl-h2ollmstudio`) | *TBD* | *TBD* | *TBD* | *TBD* | RootFS (installed packages, binaries, configs) + CephFS PVC (`/workspace`) | Running H2O server, CPU RAM, GPU VRAM state | *TBD* | *Pending Run* |
-| 7 | **Ollama Open WebUI** (`tpl-ollama-openwebui`) | *TBD* | *TBD* | *TBD* | *TBD* | RootFS (installed packages, binaries, configs) + CephFS PVC (`/workspace`) | Running Ollama/WebUI process, CPU RAM, GPU VRAM models | *TBD* | *Pending Run* |
-| 8 | **Axolotl LLM** (`tpl-axolotl`) | *TBD* | *TBD* | *TBD* | *TBD* | RootFS (`pip` fine-tuning packages, SSH/configs) + CephFS PVC (`/workspace`) | Running fine-tune process, CPU RAM, GPU VRAM state | *TBD* | *Pending Run* |
-| 9 | **Pytorch Ubuntu 22.04** (`tpl-pytorch-ubuntu-22-04`) | *TBD* | *TBD* | *TBD* | *TBD* | RootFS (`pip` libraries, scripts, tools) + CephFS PVC (`/workspace`) | Running training process, CPU RAM, GPU VRAM tensors | *TBD* | *Pending Run* |
-| 10 | **Ubuntu 22.04** (`tpl-ubuntu-22-04`) | *TBD* | *TBD* | *TBD* | *TBD* | RootFS (installed binaries, packages, `/opt/marker`) + CephFS PVC (`/workspace`) | Running processes, CPU RAM, GPU VRAM | *TBD* | *Pending Run* |
-| 11 | **Ubuntu 22.04 VSCode** (`tpl-ubuntu-vscode`) | *TBD* | *TBD* | *TBD* | *TBD* | RootFS (extensions, packages, configs) + CephFS PVC (`/workspace`) | Running VSCode server, CPU RAM, GPU VRAM | *TBD* | *Pending Run* |
-| 12 | **`neev/ubuntu-vscode`** | *TBD* | *TBD* | *TBD* | *TBD* | RootFS (extensions, packages, configs) + CephFS PVC (`/workspace`) | Running VSCode server, CPU RAM, GPU VRAM | *TBD* | *Pending Run* |
+| # | Template (`id`) | VRAM Utilization | Cold Start Time | Checkpoint Size | Compressed Size | Checkpoint Time | Restore Time | Restore in Another Workload | Result |
+|---:|---|---:|---:|---:|---:|---:|---:|:---:|---|
+| 1 | **Pytorch Ubuntu 24.04** (`tpl-pytorch-ubuntu-24-04`) | 18,417 MB (15,448 MB PyTorch) | 75.13 s | 814.1 MB | 157.12 MB (`.tar.zst`) | 0.18 s capture + 9.05 s S3 upload | 65.76 s to Step 1 (16.02 s Pod Ready in local run) | ✅ | **PASS (Same-Node)** |
+| 2 | **TensorFlow CUDA 12.9** (`tpl-tensorflow-cuda-12-9`) | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *Not Tested* | *Pending Run* |
+| 3 | **vLLM Inference** (`tpl-vllm`) | 31,040 MB | 200.26 s | 541.0 MB | 87.55 MB (`.tar.zst`) | 0.12 s capture + 6.52 s S3 upload | 19.92 s Pod Ready / 96.79 s to 200 OK | ✅ | **PASS (Same-Node)** |
+| 4 | **Triton Inference Server** (`tpl-triton-server-vllm`) | 22,469 MB | 151.6 s | 381.4 MB | 56.01 MB (`.tar.zst`) | 0.10 s capture + 13.40 s S3 upload | *TBD* | ✅ | *Restoring via CSI Gate* |
+| 5 | **ComfyUI** (`tpl-comfyui`) | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *Not Tested* | *Pending Run* |
+| 6 | **Ollama Open WebUI** (`tpl-ollama-openwebui`) | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *Not Tested* | *Pending Run* |
+| 7 | **Axolotl LLM** (`tpl-axolotl`) | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *Not Tested* | *Pending Run* |
