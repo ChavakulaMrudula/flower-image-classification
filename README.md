@@ -40,7 +40,7 @@ uploaded to S3 before the pod is deleted. On **Resume**, the Checkpoint CSI driv
 that snapshot from S3 onto **any available node** with a compatible GPU, so a paused
 runtime is not tied to the node it originally ran on.
 
-The architecture is structured around four components:
+The architecture is structured around three components:
 
 - **SnapshotJob CR and SnapshotJobReconciler (`sandbox-sr-operator`):** The `SnapshotJob`
   is a Kubernetes Custom Resource (`snapshotjobs.sandbox.neevcloud.com`), executed on the
@@ -60,9 +60,6 @@ The architecture is structured around four components:
   restore pod is rebuilt from the same image digest.
 - **Checkpoint CSI driver (`checkpoint.csi.neev.io`):** On resume, downloads the snapshot
   from S3, verifies its sha256, and provides it on the node before the container starts.
-- **Model prefetch (`airuntime-operator`):** After the restored container starts, reads
-  the model files cached on the PVC with four parallel streams, so they are in the page
-  cache when the user's framework loads them.
 
 ```mermaid
 flowchart LR
@@ -85,11 +82,10 @@ flowchart LR
         subgraph TargetNode["Target GPU Node (Resume)"]
             direction TB
             CSI["Checkpoint CSI Driver<br/>(DaemonSet Plugin)"] -->|"Provides snapshot before start"| P2["Restored Pod<br/>(fs-image-path restore,<br/>fresh processes)"]
-            P2 -->|"4x parallel read"| PF["Model files on PVC<br/>→ page cache"]
         end
 
         AO -->|"Creates SnapshotJob CR"| SJ
-        AO -->|"Creates restore pod,<br/>runs model prefetch"| P2
+        AO -->|"Creates restore pod"| P2
     end
 
     S3[("S3 Object Storage<br/>airuntime-snapshots bucket")]
@@ -119,14 +115,100 @@ For a runtime to support pause and resume, it must meet the following requiremen
    - *On-Demand:* GPU compute billing freezes to **$0.00** upon pause, and the GPU is released to the shared pool.
    - *Reserved:* The user can still pause/resume their workload; existing committed reservation terms continue under their contract.
 
-There is no GPU memory requirement. In the PoC, runtimes using 18–31 GB of GPU memory were
-paused and resumed.
+---
+
+### Implementation Plan
+
+#### Overview
+
+On pause, the container's RootFS (installed packages, binaries and configuration) is
+saved to S3 with `runsc fscheckpoint`, the pod is deleted and the GPU is released. On
+resume, a new pod starts on any node with the same GPU model, the RootFS is restored on
+top of the same image, and the same CephFS PVC is attached again. Only running processes
+and memory start fresh.
+
+The CephFS PVC (`NEEV_WORKSPACE_DIR`) holds the user's files and every template's model
+and package caches. It is kept across pause and never copied into the snapshot, so the
+snapshot stays small (45.59–164.25 MB in the PoC, with 15.23 GB of models on the PVC).
+
+Because models stay on CephFS, nothing is downloaded again on resume, but the model files
+must be read back from CephFS when the model is loaded. Frameworks read these files one
+after another over a single stream at about 55.5 MB/s, so a resumed runtime can take
+longer to load its model than a cold start that downloads it. To fix this, a small background
+program runs inside the runtime. When the user starts loading a
+model, it reads the model's files 4 at a time instead of one by one, which is about twice
+as fast (104.4–125.7 MB/s). The files are then already in memory when the framework
+needs them, and the model loads faster than in a cold start. If the user does not load a
+model, the program stays idle and uses no memory.
+
+#### Part 1: Filesystem Capture (`runsc fscheckpoint`)
+
+**Today.** `sandbox-sr-operator` runs `runsc fscheckpoint` with only `--path /workspace`.
+The RootFS is not captured, so everything the user installed is lost when the pod is
+deleted.
+
+**Change.** `fsCheckpointArgs` passes both paths:
+
+```bash
+runsc --root /run/containerd/runsc/k8s.io fscheckpoint \
+  --image-path=/var/lib/neev-checkpoint-scratch/<namespace>/<snapshot-job-name>/checkpoint \
+  --path / \
+  --path /workspace \
+  --direct \
+  --leave-running \
+  <container-id>
+```
+
+| Flag | Why |
+|---|---|
+| `--path /` | Captures the RootFS writable layer: packages, binaries, configuration. |
+| `--path /workspace` | Keeps the existing workspace path in the capture. The 15 GB of weights on the PVC stay on CephFS, so the snapshot stays small. |
+| `--direct` | Writes `multitar.img` with `O_DIRECT` when the scratch filesystem supports it, so the capture does not fill the container's page cache while the workload runs. |
+| `--leave-running` | The workload keeps running on the GPU during the capture (0.10–0.17 s in the PoC). If anything fails, the runtime is untouched. |
+
+#### Part 2: Model Prefetch
+
+**Problem.** After a resume, the model files are already on the PVC, so the model does not
+have to be downloaded again. However, a large model is split into several shard files,
+and frameworks read them one at a time over a single CephFS connection. This reads at only
+**55.5 MB/s**, so loading a model from the PVC can take longer than a cold start that
+downloads it from the internet.
+
+**What the PoC showed.** Reading all the shards at the same time, with 4 parallel
+streams, raised the read speed to **104.4–125.7 MB/s**, about twice as fast. With the
+shards read this way before loading, resume became faster than a cold start.
+
+**Implementation.** `airuntime-operator` adds a new volume to every runtime pod that has a
+PVC and keeps a small background program in that volume. When the container starts, this
+background program starts running.
+
+This program watches the processes running in the container: every 2 seconds it looks at
+which files each process has opened. On resume, when the user tries to load a model stored
+on the PVC, the framework opens the model's first file, and the program sees it. It then
+finds the other files of the same model and reads all of them from the PVC into RAM with
+4 parallel streams, so the framework finds them already in RAM and the model loads
+faster. Until a model is loaded, the program reads nothing. It does not load all the
+cached files into RAM at resume, because that would waste RAM if the user does not load a
+model.
+
+Step by step:
+
+1. **Idle watcher.** The program runs in the background in every AIRuntime pod
+   that has a PVC (`NEEV_WORKSPACE_DIR`). Every 2 s it checks `/proc/<pid>/fd` and
+   `/proc/<pid>/maps`. While no model is loaded it reads nothing from storage and uses no
+   memory for cache.
+2. **Load detection.** When a process starts reading a model file stored on the PVC, the
+   watcher notices it and finds all the other files that belong to the same model.
+3. **4-stream read.** It reads the model's files from the PVC into RAM with **4 parallel
+   streams**, so the framework finds them already in memory.
+4. **50% memory guard.** Before reading, the model's total size is checked against the
+   pod's memory limit. A model larger than **50%** of the limit is skipped, to keep RAM
+   headroom and avoid OOM kills.
+5. Each model is read once per pod. Nothing is stored in the database.
 
 ---
 
 ### Pause Flow
-
-The pause flow is the same for every template.
 
 When a user triggers Pause (`POST .../airuntimes/{id}/pause`), the runtime is paused as follows:
 
@@ -139,7 +221,7 @@ When a user triggers Pause (`POST .../airuntimes/{id}/pause`), the runtime is pa
    (CR) in the **Kubernetes API Server**, returning `202 Pausing` to the user.
 3. **SnapshotJob Creation (`airuntime-operator`):**
    `airuntime-operator` watches the `AIRuntime` CR. Upon detecting `spec.paused = true`,
-   it creates the `SnapshotJob` CR and keeps it in the **Kubernetes API Server**:
+   it creates the `SnapshotJob` CR in the **Kubernetes API Server**:
    ```yaml
    apiVersion: sandbox.neevcloud.com/v1alpha1
    kind: SnapshotJob
@@ -290,24 +372,16 @@ flowchart LR
 
 ### Resume Flow
 
-The resume flow is the same for every template.
 
 When a user triggers Resume (`POST .../airuntimes/{id}/resume`), the runtime is restored as follows:
 
-1. **User Request & Validation:**
-   The customer calls `/resume`. `airuntime-service` checks permissions, verifies the
-   runtime is in `Paused` phase, and loads the active snapshot record (object storage URI,
-   sha256 checksum, size and `build_descriptor`).
-2. **Compatibility Check & GPU Reservation:**
-   `airuntime-service` compares the snapshot's `build_descriptor` with regional inventory
-   to find a node with a free GPU of the same model and a compatible `runsc` build. It
-   reserves the GPU on the target node via `inventory-service` and transitions runtime
-   phase to `Resuming`.
-3. **Spec Patch via Kubernetes API Server (`airuntime-service`):**
-   `airuntime-service` patches the runtime's `AIRuntime` CR in the **Kubernetes API
-   Server**. These are fields in the CR's `spec`, not labels:
+1. **User Request & Validation:** The customer calls `/resume`. `airuntime-service` checks permissions, verifies the runtime is in `Paused` phase, and loads the active snapshot record (object storage URI, sha256 checksum, size, `snapshot_type`, and `build_descriptor`).
+
+2. **Compatibility Check & GPU Reservation:** `airuntime-service` compares the snapshot's `build_descriptor` with regional inventory to find a node with a free GPU of the same model and a compatible `runsc` build. It reserves the GPU on the target node via `inventory-service` and transitions runtime phase to `Resuming`.
+
+3. **Spec Patch via Kubernetes API Server (`airuntime-service`):** `airuntime-service` patches the runtime's `AIRuntime` CR in the Kubernetes API Server of the region's data-plane cluster (fields in `spec`, not labels). The patch sets:
    - `spec.paused = false`;
-   - `spec.restore` (new field): the snapshot ID, object storage URI and sha256 checksum.
+   - `spec.restore` (new field): snapshot ID, object storage URI, and sha256 checksum.
 
    ```yaml
    apiVersion: ai.neevcloud.com/v1alpha1
@@ -323,32 +397,17 @@ When a user triggers Resume (`POST .../airuntimes/{id}/resume`), the runtime is 
        sha256: <recorded-sha256>
    ```
 
-   `airuntime-service` then returns `202 Resuming` to the customer.
-4. **Restore Pod Creation (`airuntime-operator`):**
-   `airuntime-operator` watches the `AIRuntime` CR. Upon seeing `spec.restore` set, it
-   builds the restore pod from the same image digest, attaches the GPU resource claim and
-   the same CephFS PVC, adds the gVisor **filesystem** restore annotation
-   (`dev.gvisor.internal.restore.fs-image-path`), and injects the Checkpoint CSI gate
-   volume (`ckpt-gate`):
+   The updated CR is saved in the Kubernetes API Server, where `airuntime-operator` watches it. `airuntime-service` then returns `202 Resuming` to the customer.
+
+4. **Pod Creation & Resource/Gate Attachment (`airuntime-operator`):** `airuntime-operator` watches the `AIRuntime` CR from the API server. Upon seeing `spec.restore` set, it builds the restore pod from the same image digest, attaches the GPU resource claim and CephFS PVC, adds the gVisor filesystem restore annotation (`dev.gvisor.internal.restore.fs-image-path`), and injects the Checkpoint CSI gate volume (`ckpt-gate`):
+
    ```yaml
    metadata:
      annotations:
        dev.gvisor.internal.restore.fs-image-path: /var/lib/neev-checkpoint-scratch/<namespace>/<snapshot-job-name>/checkpoint
    spec:
-     runtimeClassName: runsc-root-self
      nodeName: <target-gpu-node>
-     containers:
-     - name: airuntime
-       volumeMounts:
-       - name: workspace
-         mountPath: /workspace
-       - name: ckpt-gate
-         mountPath: /var/run/neev-checkpoint-gate
-         readOnly: true
      volumes:
-     - name: workspace
-       persistentVolumeClaim:
-         claimName: <same-pvc>
      - name: ckpt-gate
        csi:
          driver: checkpoint.csi.neev.io
@@ -356,37 +415,16 @@ When a user triggers Resume (`POST .../airuntimes/{id}/resume`), the runtime is 
            objectRef: s3://airuntime-snapshots/<namespace>/<runtime_id>/<snapshot_id>.tar.zst
            sha256: <recorded-sha256>
    ```
-5. **Scheduling:** The restore pod carries `nodeName` for the reserved node, so it is bound
-   directly to the target GPU worker node.
-6. **CSI Snapshot Download (Before Container Creation):**
-   Before the container is created, the Checkpoint CSI driver on the target node downloads
-   the snapshot from S3 into the node's scratch path and verifies its sha256 checksum.
-7. **Filesystem Restore & Container Start:**
-   gVisor restores the filesystem from `fs-image-path` on top of the container image, and
-   the container starts from its entrypoint with fresh processes and a fresh GPU context.
-   Installed packages, configuration files and `/workspace` files are in place. The pod
-   became Ready 13.97–17.97 s after it was created in the PoC.
-8. **Ready:**
-   When the pod is Ready, `airuntime-operator` sets phase `Running`. `airuntime-service`
-   resumes compute billing, then deletes the snapshot from S3 and deletes the snapshot
-   record.
-9. **Model Prefetch (4 parallel streams, `airuntime-operator`):**
-   Once the container is running, `airuntime-operator` runs the prefetch inside it through
-   the Kubernetes exec API. It reads every cached model shard on the PVC with four
-   parallel streams, which puts them in the page cache:
-   ```bash
-   find -L /workspace/.cache/huggingface/hub/models--*/snapshots -name "*.safetensors" \
-     | xargs -P4 -I{} dd if={} of=/dev/null bs=16M status=none
-   ```
-   - It runs in the background and does not hold the runtime's `Running` phase; the
-     runtime is usable while it runs, and a model load started during the prefetch reads
-     the shards that are already warm from memory.
-   - When it finishes, `airuntime-operator` sets the `ModelCacheWarm` condition on the
-     `AIRuntime` status. A failed prefetch only leaves the condition unset; it never fails
-     the resume.
-   - It is skipped when the cached shards add up to more than half of the pod's memory
-     limit, since the page cache counts against that limit.
-   - A runtime with no cached models finds no files and does nothing.
+
+   `airuntime-operator` submits this restore pod to the Kubernetes API Server.
+
+5. **Scheduling:** `airuntime-reconciler` reads the restore pod from the Kubernetes API Server and schedules it onto the reserved GPU worker node (`nodeName`).
+
+6. **CSI Snapshot Download (Before Container Creation):** Before starting the container, the Checkpoint CSI driver (`checkpoint.csi.neev.io`) on that node downloads the snapshot from S3 into `/var/lib/neev-checkpoint-scratch/<namespace>/<snapshot-job-name>/checkpoint/` and verifies its sha256 checksum.
+
+7. **`runsc` Filesystem Restore & Container Startup:** gVisor restores the container's RootFS from the checkpoint directory (`fs-image-path`), re-attaches the PVC, and starts the container fresh with the background prefetch watcher running. Once the pod is Ready, compute billing resumes and the S3 snapshot is deleted.
+
+8. **Model Reload & Prefetch:** When the user reloads the model, it reads from the PVC instead of re-downloading from the internet. As soon as the first shard opens, the prefetch watcher reads the remaining shards across 4 parallel streams into RAM (unless the model exceeds 50% of pod memory), so those shards load from RAM rather than a slow single CephFS stream.
 
 #### Resume Flow Diagram
 
@@ -420,7 +458,6 @@ flowchart LR
             end
             R10["gVisor restores filesystem<br/>(fs-image-path)"]
             R11["Container starts from entrypoint<br/>(fresh processes, fresh GPU context,<br/>PVC re-attached)"]
-            R12["Model prefetch<br/>(4 parallel streams,<br/>PVC → page cache)"]
             KL -->|"8. before container start,<br/>kubelet calls CSI driver"| CSI
             CSI -->|"10. snapshot ready,<br/>container can start"| R10
             R10 -->|"11"| R11
@@ -442,37 +479,7 @@ flowchart LR
     CR -->|"14. status sync: Running,<br/>resume compute billing"| AS
     AS -->|"15. delete snapshot from S3"| S3
     AS -->|"16. delete snapshot record"| DB
-    AO -->|"17. exec prefetch<br/>(background)"| R12
-    R12 -->|"18. ModelCacheWarm"| CR
 ```
-
-#### Why the Model Prefetch Is Needed
-
-Model weights are not in the snapshot. In the PoC, the 15.23 GB
-`Qwen/Qwen2.5-7B-Instruct` model was cached on the CephFS PVC, and the vLLM runtime
-serving it produced a 453.6 MB snapshot (45.59 MB compressed). On resume the model is
-loaded from the PVC with no download, but frameworks read the shards one at a time, and a
-single stream read CephFS at only 55.5 MB/s (54.2 MB/s in `runc`, so gVisor is not the
-limit). With that single-stream read, the vLLM resume (322.97 s) was slower than a cold
-start that downloads the model from Hugging Face (308.15 s).
-
-Reading the shards in parallel first puts them in the page cache:
-
-| Streams | CephFS read rate |
-|---|---|
-| 1 | 55.5 MB/s |
-| 2 | 96.7 MB/s |
-| 3 | 116.6 MB/s |
-| **4** | **104.4–125.7 MB/s** |
-
-Four streams saturated the node's 1 Gbps (125 MB/s) ceiling; more streams gave no further
-gain. After the four-stream prefetch, weight loading took **3.90 s** (vLLM) and **2.61 s**
-(PyTorch), and the resume became faster than a cold start:
-
-| Template | Cold start | Resume, 1 stream | Resume, 4-stream prefetch |
-|---|---|---|---|
-| vLLM | 308.15 s | 322.97 s | **224.49 s** |
-| PyTorch | 381.17 s | 353.61 s | **205.27 s** |
 
 ---
 
@@ -564,20 +571,6 @@ After the filesystem snapshot is uploaded to S3, the pod is deleted and the GPU 
 | `401` | `unauthorized` | The request is not authenticated or authorized. |
 | `404` | `not_found` | The specified AIRuntime does not exist in the requested project. |
 | `500` | `internal_server_error` | An unexpected error occurred while processing the request. |
-
-**Asynchronous Pause Failure**
-
-The pause request returns `202 Pausing` first; the snapshot is taken afterwards on the GPU node. If the capture or upload fails, the pause fails and is recorded as follows:
-
-1. `sandbox-sr-operator` marks the `SnapshotJob` `Failed` with one of `checkpoint_failed`, `empty_capture`, `store_failed` or `timeout`.
-2. `airuntime-operator` sets the AIRuntime phase back to `Running`. The workload was never interrupted.
-3. `airuntime-service` updates the snapshot record created for this pause in `airuntime_snapshots`:
-
-   | Column | Value |
-   |---|---|
-   | `status` | `failed` |
-   | `failure_reason` | the SnapshotJob failure reason, e.g. `store_failed` |
-
 ## 2. Resume AIRuntime
 
 Initiates the resume operation for a paused AIRuntime.
@@ -681,6 +674,7 @@ CREATE TABLE airuntime_snapshots (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     airuntime_id UUID NOT NULL REFERENCES airuntimes(id) ON DELETE CASCADE,
     name VARCHAR(255) NOT NULL,
+    snapshot_type VARCHAR(16) NOT NULL DEFAULT 'filesystem', -- filesystem (future: memory/full)
     status VARCHAR(16) NOT NULL,          -- pending, ready, failed
     failure_reason VARCHAR(64),           -- checkpoint_failed, empty_capture, store_failed, timeout, resume_failed
     storage_uri TEXT,                     -- set when ready
@@ -694,18 +688,19 @@ CREATE TABLE airuntime_snapshots (
 CREATE INDEX idx_airuntime_snapshots_airuntime_id ON airuntime_snapshots(airuntime_id);
 ```
 
+- **Snapshot type:** records whether the snapshot is `filesystem` (used in v1) or a future full CPU/GPU memory snapshot, so resume restores it with the matching mode.
 - **Status:** a record is created `pending` when the pause is accepted. It becomes `ready` when the snapshot is uploaded, with `storage_uri`, `size_bytes`, `sha256` and `build_descriptor` filled in, or `failed` when the pause fails, with only `failure_reason` set. These columns are nullable because a failed attempt has no snapshot.
 - **Failure reason:** the reason a pause failed is stored only here, in `failure_reason`. It is not stored on the runtime.
 
 **Example: how one snapshot record is filled** (size from the PoC vLLM snapshot; hashes are illustrative)
 
-| Request / event | id | airuntime_id | name | status | failure_reason | storage_uri | size_bytes | sha256 | build_descriptor | created_at | updated_at |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| `POST /pause` accepted | `9f1c...` | `a1b2...` | `snap-my-vllm-runtime-pause` | `pending` | `NULL` | `NULL` | `NULL` | `NULL` | `NULL` | `10:00:00` | `10:00:00` |
-| Pause succeeded | `9f1c...` | `a1b2...` | `snap-my-vllm-runtime-pause` | `ready` | `NULL` | `s3://airuntime-snapshots/.../sj-9f1c.tar.zst` | 45.59 MB | `3a7bd3e2...` | `{"image": "...@sha256:...", "runscVersion": "runsc-20261109", "gpuModel": "RTX 5090", "gpuCount": 1, ...}` | `10:00:00` | `10:00:15` |
-| Pause failed (upload) | `9f1c...` | `a1b2...` | `snap-my-vllm-runtime-pause` | `failed` | `store_failed` | `NULL` | `NULL` | `NULL` | `NULL` | `10:00:00` | `10:00:15` |
-| Resume failed | `9f1c...` | `a1b2...` | `snap-my-vllm-runtime-pause` | `ready` | `resume_failed` | `s3://airuntime-snapshots/.../sj-9f1c.tar.zst` | 45.59 MB | `3a7bd3e2...` | `{"image": "...@sha256:...", ...}` | `10:00:00` | `12:05:00` |
-| Resume succeeded | record deleted | | | | | | | | | | |
+| Request / event | id | airuntime_id | name | snapshot_type | status | failure_reason | storage_uri | size_bytes | sha256 | build_descriptor | created_at | updated_at |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `POST /pause` accepted | `9f1c...` | `a1b2...` | `snap-my-vllm-runtime-pause` | `filesystem` | `pending` | `NULL` | `NULL` | `NULL` | `NULL` | `NULL` | `10:00:00` | `10:00:00` |
+| Pause succeeded | `9f1c...` | `a1b2...` | `snap-my-vllm-runtime-pause` | `filesystem` | `ready` | `NULL` | `s3://airuntime-snapshots/.../sj-9f1c.tar.zst` | 45.59 MB | `3a7bd3e2...` | `{"image": "...@sha256:...", "runscVersion": "runsc-20261109", "gpuModel": "RTX 5090", "gpuCount": 1, ...}` | `10:00:00` | `10:00:15` |
+| Pause failed (upload) | `9f1c...` | `a1b2...` | `snap-my-vllm-runtime-pause` | `filesystem` | `failed` | `store_failed` | `NULL` | `NULL` | `NULL` | `NULL` | `10:00:00` | `10:00:15` |
+| Resume failed | `9f1c...` | `a1b2...` | `snap-my-vllm-runtime-pause` | `filesystem` | `ready` | `resume_failed` | `s3://airuntime-snapshots/.../sj-9f1c.tar.zst` | 45.59 MB | `3a7bd3e2...` | `{"image": "...@sha256:...", ...}` | `10:00:00` | `12:05:00` |
+| Resume succeeded | record deleted | | | | | | | | | | | |
 
 A pause ends as either `ready` or `failed`, never both. A `ready` record is deleted only after a successful resume.
 - **Automatic Cleanup (`ON DELETE CASCADE`):** If the customer deletes the AIRuntime, all associated snapshots are automatically pruned.
@@ -741,16 +736,10 @@ The infrastructure requirements needed on GPU nodes running pausable runtimes:
 1. **Configure `runsc` (`runsc-root-self` RuntimeClass) with:**
    - `nvproxy = "true"`
    - `overlay2 = "root:self"`
-2. **Filesystem capture in `sandbox-sr-operator`:**
-   - `snapshotType: filesystem` runs `runsc fscheckpoint` with `--path /` and `--path /workspace`, verifies the capture is not empty, and uploads the `.tar.zst` to S3.
-3. **Checkpoint CSI driver (`checkpoint.csi.neev.io`):**
-   - Deployed on every GPU node that can receive a resume.
-4. **`airuntime-operator` exec permission:**
-   - RBAC for `pods/exec` in runtime namespaces, to run the model prefetch in the restored container.
-5. **GPU Device Bind Mount:**
+2. **NVIDIA `cuda-checkpoint` Tooling:**
+   - Install NVIDIA `cuda-checkpoint` on each node (`/opt/cuda-checkpoint/`) and mount it into runtime pods to freeze CUDA kernels and detach/re-attach GPU memory.
+3. **GPU Device Bind Mount:**
    - The GPU Operator creates the GPU device files under `/run/nvidia/driver/dev`, but `runsc` looks for them in host `/dev`. Bind-mount `/run/nvidia/driver/dev/nvidia*` to host `/dev/nvidia*` on each GPU node so the sandbox can access the GPU.
-
-`cuda-checkpoint` is not needed on the nodes or mounted into runtime pods.
 
 ---
 
@@ -766,68 +755,26 @@ The infrastructure requirements needed on GPU nodes running pausable runtimes:
 
 ### Trade-offs
 
-- **In-memory state is not preserved:** running processes, loaded models, KV cache and in-progress training steps are lost. Resume behaves like a start with the user's installed environment already in place. Training jobs continue only from checkpoints they wrote to `/workspace`.
-- **Model reload on resume:** models are loaded again from the PVC. The four-stream prefetch keeps the resume faster than a cold start (224.49 s vs 308.15 s for vLLM), but the first model load still waits for the CephFS read, which is capped at the node's ~125 MB/s.
-- **Prefetch uses pod memory:** the prefetched shards sit in the page cache, which counts against the pod's memory limit. The prefetch is skipped when the shards exceed half of that limit.
-- **Writes after the capture are lost:** the capture runs with `--leave-running`, so RootFS changes made between the capture and the pod deletion are not in the snapshot. Writes to the PVC are not affected.
-- **Snapshot size grows with RootFS writes:** a user who installs many large packages produces a larger snapshot and a longer upload.
+- **In-memory state is not preserved:** Running processes, loaded model weights in VRAM,
+  KV cache, and in-progress training steps are not saved. On resume, workloads restart from
+  their entrypoint with RootFS packages, configs, and PVC data intact, and resume training
+  from checkpoints written to `/workspace`.
 
----
-
-### PoC Results
-
-PoC report: `poc/gvisor-gpu/FILESYSTEM_ONLY_SNAPSHOT_POC_REPORT.md`.
-
-| | |
-|---|---|
-| **Environment** | Dev cluster (`gpu-gvisor-poc`) |
-| **Runtime** | `runsc-root-self` (`runsc-20261109`) |
-| **Nodes** | `stg-nc-workload1-worker-4` (RTX PRO 6000 Blackwell 96 GB), `stg-nc-workload1-worker-3` (RTX 5090 32 GB) |
-| **Model** | `Qwen/Qwen2.5-7B-Instruct`, 15.23 GB, cached on the CephFS PVC |
-
-**Steps:** deploy the workload under `runsc-root-self` with CephFS at `/workspace`; write a
-marker file to the RootFS (`/root/test_rootfs.txt`) and to `/workspace`
-(`/workspace/test_pvc.txt`) and install `jq`; create a `SnapshotJob` with
-`snapshotType: filesystem`; delete the source pod to release the GPU; create the restore
-pod with the `fs-image-path` annotation and the CSI gate volume; verify the marker files
-and `jq --version` in the restored pod.
-
-| Template | VRAM used | Cold start | Snapshot (on disk / compressed) | Capture + upload | Pod Ready after restore | Resume, 1 stream | Resume, 4-stream prefetch | Restore in another workload | Result |
-|---|---:|---:|---:|---:|---:|---:|---:|:---:|---|
-| PyTorch Ubuntu 24.04 | 18,417 MB | 381.17 s | 827.3 MB / 164.25 MB | 0.17 s + 14.93 s | 16.02 s | 353.61 s | **205.27 s** | ✅ | **Pass** |
-| vLLM | 31,040 MB | 308.15 s | 453.6 MB / 45.59 MB | 0.13 s + 10.44 s | 13.97 s | 322.97 s | **224.49 s** | ✅ | **Pass** |
-| Triton (vLLM backend) | 22,469 MB | 151.6 s | 381.4 MB / 56.01 MB | 0.10 s + 13.40 s | 17.97 s | not measured | not measured | ✅ | **Pass** |
-
----
 
 ### Open Questions
 
-- **Pause/Resume Support for Reserved Plans:** Since customers on Reserved plans have committed contracts where billing continues regardless of runtime state, should pause/resume be allowed for reserved instances, or restricted strictly to On-Demand plans?
-- **Restoring on Different GPU Models:** A filesystem snapshot holds no GPU state, so it could technically resume on a different GPU model (for example RTX 5090 to RTX PRO 6000). Do we allow this, given that plans are priced per GPU model, or keep resume pinned to the same model?
-- **Resume Queueing:** If all matching GPUs are currently allocated during resume, should the request be queued automatically or rejected with `400 insufficient_resources`?
-- **Snapshot Retention Policy:** What is the maximum duration a paused snapshot is retained before being flagged for deletion?
-- **Freezing before capture:** Should the workload be frozen from the start of the capture until the pod is deleted, so no RootFS write is lost in between, at the cost of stopping the workload a few seconds earlier?
-- **Prefetch beyond Hugging Face:** The prefetch reads the Hugging Face cache. Should it also cover other model locations on the PVC (for example Ollama or ComfyUI model directories)?
+- **Support Pause/Resume on Reserved Plans?** Reserved customers already reserve a GPU for
+  a fixed term (multiple months) and pay regardless of runtime state, so pausing only
+  releases the GPU without saving on compute billing. Should pause and resume be enabled for
+  Reserved plans, or limited to On-Demand plans only?
 
 ---
 
 ### Rejected Approaches
 
-#### 1. Full Memory + CUDA Checkpoint (`cuda-checkpoint` + `runsc checkpoint`)
-
-- **Overview:** Lock CUDA with `cuda-checkpoint --action lock`, copy GPU memory into CPU RAM with `--action checkpoint`, run `runsc checkpoint` to capture CPU RAM and the copied GPU state, and upload it to S3. On resume, `runsc restore` and `cuda-checkpoint --action restore` / `--action unlock` on the new GPU.
-
-**Why It Was Rejected:**
-- **Snapshot size:** memory snapshots produce much larger archives (**18–39 GB**) that take significantly more time and bandwidth to upload and store in S3, against 46–164 MB compressed for a filesystem snapshot.
-- **GPU memory threshold:** keeping uploads practical needs a VRAM cap (5 GB was proposed), which excludes almost every inference server with a loaded model.
-- **Template-specific steps:** vLLM needs `POST /pause` and `POST /sleep` before capture and `/wake_up` and `/resume` after restore; the filesystem snapshot needs no template-specific steps.
-- **Node requirements:** every node needs `cuda-checkpoint` installed and mounted into pods, and the GPU model and driver version must match on resume.
-
-#### 2. Summary of Other Rejected Approaches
-
-| Rejected Approach | Overview | Why It Was Rejected |
-|---|---|---|
-| **vLLM & Triton Weight Offload via PVC** | Drop weights and KV cache from VRAM through the server's API (vLLM `/sleep?level=2`, Triton `/unload`), take a small process snapshot (~124 MB) with `cuda-checkpoint` + `runsc checkpoint`, and reload weights from the PVC on resume. | - Works only for templates with an unload API.<br/>- Still needs `cuda-checkpoint` and a matching GPU and driver.<br/>- Still reloads weights on resume, which the filesystem snapshot also does, for every template. |
-| **Re-downloading Models from Central S3 (`validated-models`)** | Clear the model from GPU memory, take a small process snapshot (< 500 MB), and reload weights from the platform's model library on resume. | - Applies only to models from the platform library.<br/>- Same `cuda-checkpoint` and same-GPU requirements as above. |
-| **CPU-Only Snapshot (skipping `cuda-checkpoint`)** | `runsc checkpoint` of CPU RAM only, on a running GPU workload. | - gVisor panics (`nvproxy: object handle is not restorable`) while processes hold the GPU.<br/>- The restored process would have no GPU memory or CUDA context. |
-| **External KV Cache Offload (LMCache / Redis)** | Offload the KV cache to an external regional Redis cluster. | - Requires managing Redis clusters in every region; reserved for `aimodel` serving-level cache sharing. |
+| Rejected Approach | Why It Was Rejected |
+|---|---|
+| **Full Memory + CUDA Checkpoint (`cuda-checkpoint` + `runsc checkpoint`)** | - **Snapshot size:** produces **18–39 GB** archives (slow upload/storage) vs **46–164 MB** compressed for a filesystem snapshot.<br/>- **GPU memory cap:** practical uploads require a ~5 GB VRAM limit, excluding almost every inference server.<br/>- **Template-specific steps:** vLLM requires `/pause` + `/sleep` before capture and `/wake_up` + `/resume` on restore.<br/>- **Node/GPU coupling:** requires `cuda-checkpoint` on every node and pod, plus matching GPU model and driver on resume. |
+| **vLLM & Triton Weight Offload via PVC** | - Works only for templates with an unload API.<br/>- Still needs `cuda-checkpoint` and a matching GPU and driver.<br/>- Still reloads weights on resume, which the filesystem snapshot also does, for every template. |
+| **Re-downloading Models from Central S3 (`validated-models`)** | - Applies only to models from the platform library.<br/>- Same `cuda-checkpoint` and same-GPU requirements as above. |
+| **CPU-Only Snapshot (skipping `cuda-checkpoint`)** | - gVisor panics (`nvproxy: object handle is not restorable`) while processes hold the GPU.<br/>- The restored process would have no GPU memory or CUDA context. |
