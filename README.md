@@ -2,16 +2,11 @@
 
 ## Problem Statement
 
-Stopping an AIRuntime releases the GPU and ends compute billing while keeping the CephFS
-PVC (`/workspace`), but deleting the pod wipes everything installed in the container's
-root filesystem (RootFS) — packages, binaries, and configuration files — forcing users to
-reinstall and reconfigure on restart.
+When an AIRuntime is stopped, the GPU is released and compute billing ends, while the CephFS PVC (`/workspace`) remains intact. However, deleting the pod also removes everything installed in the container's writable RootFS, including packages, binaries, configuration files, and other runtime modifications. Any in-memory application state is also lost. As a result, users must reinstall software and reconfigure their environment when the AIRuntime restarts.
 
-Taking a full CPU and GPU memory checkpoint produces large **18–39 GB** archives that are
-slow to upload, store, and restore. Instead, AIRuntime pause takes a **filesystem-only
-snapshot** (`runsc fscheckpoint`) of only the container's writable RootFS layer
-(**46–164 MB** compressed), releasing the GPU while preserving installed software and
-configuration across resume.
+Preserving the complete CPU and GPU memory state through a checkpoint is expensive, producing large **18–39 GB** archives that take significant time to capture, upload, store, and restore.
+
+To avoid this overhead, AIRuntime pause uses a **filesystem-only snapshot** (`runsc fscheckpoint`) to capture only the container's writable RootFS layer. This preserves installed software and filesystem changes across resume without retaining CPU or GPU memory state. The GPU can be released during the pause, and compute billing can stop.
 
 ## Goals
 
