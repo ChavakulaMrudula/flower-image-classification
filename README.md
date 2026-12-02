@@ -352,16 +352,20 @@ flowchart LR
 
 ### Resume Flow
 
-
 When a user triggers Resume (`POST .../airuntimes/{id}/resume`), the runtime is restored as follows:
 
-1. **User Request & Validation:** The customer calls `/resume`. `airuntime-service` checks permissions, verifies the runtime is in `Paused` phase, and loads the active snapshot record (object storage URI, sha256 checksum, size, and `snapshot_type`).
+1. **User Request & Data Lookup (`airuntime-service`):**
+   - **From API request:** User calls `POST /resume` with `org_id`, `project_id`, and `airuntime_id` in the path (nothing in request body).
+   - **From `airuntimes` table:** Checks permissions and `Paused` status, then reads `region`, `plan_id`, `gpu_config_id`, `gpu_count`, `template_id`, and `persistent_volume_name`.
+   - **From `airuntime_snapshots` table:** Reads the `ready` snapshot row for `airuntime_id` to get `id` (`snapshot_id`), `storage_uri`, `sha256`, `size_bytes`, and `snapshot_type`.
 
-2. **GPU Reservation:** `airuntime-service` reserves the runtime's configured GPU count and model on an available node via `inventory-service` and transitions runtime phase to `Resuming`.
+2. **Billing & GPU Reservation (`airuntime-service`):**
+   - Validates active plan and funds with `billing-service` using `plan_id` and `org_id`.
+   - Reserves GPUs with `inventory-service` using `region`, `gpu_config_id`, and `gpu_count`, then marks the runtime `Resuming` in DB.
 
-3. **Spec Patch via Kubernetes API Server (`airuntime-service`):** `airuntime-service` patches the runtime's `AIRuntime` CR in the Kubernetes API Server of the region's data-plane cluster (fields in `spec`, not labels). The patch sets:
-   - `spec.paused = false`;
-   - `spec.restore` (new field): snapshot ID, object storage URI, and sha256 checksum.
+3. **Spec Patch on Existing CR (`airuntime-service`):**
+   - Reads the existing `AIRuntime` CR in Kubernetes (it already holds `spec.image`, `spec.command`, `spec.env`, `spec.apps`, `spec.storage`, and `spec.compute` from before pause).
+   - Patches only `spec.paused = false`, `spec.restore` (`snapshotId`, `storageUri`, `sha256`), then returns `202 Resuming`:
 
    ```yaml
    apiVersion: ai.neevcloud.com/v1alpha1
@@ -377,9 +381,10 @@ When a user triggers Resume (`POST .../airuntimes/{id}/resume`), the runtime is 
        sha256: <recorded-sha256>
    ```
 
-   The updated CR is saved in the Kubernetes API Server, where `airuntime-operator` watches it. `airuntime-service` then returns `202 Resuming` to the customer.
-
-4. **Pod Creation & Resource/Gate Attachment (`airuntime-operator`):** `airuntime-operator` watches the `AIRuntime` CR from the API server. Upon seeing `spec.restore` set, it builds the restore pod from the runtime's template image, attaches the GPU resource claim and CephFS PVC, adds the gVisor filesystem restore annotation (`dev.gvisor.internal.restore.fs-image-path`), and injects the Checkpoint CSI gate volume (`ckpt-gate`):
+4. **Pod Creation (`airuntime-operator`):**
+   - Watches `AIRuntime` CR and sees `spec.restore` set.
+   - Rebuilds the pod using `spec.image`, compute, env, ports, and PVC from the existing `AIRuntime` CR.
+   - Adds `dev.gvisor.internal.restore.fs-image-path`, `ckpt-gate` (`objectRef`, `sha256` from `spec.restore`):
 
    ```yaml
    metadata:
@@ -396,15 +401,19 @@ When a user triggers Resume (`POST .../airuntimes/{id}/resume`), the runtime is 
            sha256: <recorded-sha256>
    ```
 
-   `airuntime-operator` submits this restore pod to the Kubernetes API Server.
+5. **Scheduling (`airuntime-reconciler`):**
+   Schedules the restore pod onto the reserved GPU node (`nodeName`).
 
-5. **Scheduling:** `airuntime-reconciler` reads the restore pod from the Kubernetes API Server and schedules it onto the reserved GPU worker node (`nodeName`).
+6. **CSI Snapshot Download:**
+   Before the container starts, `checkpoint.csi.neev.io` on that node downloads the `.tar.zst` file from S3 to `/var/lib/neev-checkpoint-scratch/<namespace>/<snapshot-job-name>/checkpoint/` and verifies its `sha256`.
 
-6. **CSI Snapshot Download (Before Container Creation):** Before starting the container, the Checkpoint CSI driver (`checkpoint.csi.neev.io`) on that node downloads the snapshot from S3 into `/var/lib/neev-checkpoint-scratch/<namespace>/<snapshot-job-name>/checkpoint/` and verifies its sha256 checksum.
+7. **Container Restore & Startup (`runsc`):**
+   - `runsc` restores RootFS from `fs-image-path`, attaches the CephFS PVC, and starts the container fresh with `model-prefetch` in the background.
+   - Once `Ready`, phase moves to `Running`, compute billing restarts, and the S3 snapshot and DB record are deleted.
 
-7. **`runsc` Filesystem Restore & Container Startup:** gVisor restores the container's RootFS from the checkpoint directory (`fs-image-path`), re-attaches the PVC, and starts the container fresh with the background prefetch watcher running. Once the pod is Ready, compute billing resumes and the S3 snapshot is deleted.
-
-8. **Model Reload & Prefetch:** When the user reloads the model, it reads from the PVC instead of re-downloading from the internet. As soon as the first shard opens, the prefetch watcher reads the remaining shards across 4 parallel streams into RAM (unless the model exceeds 50% of pod memory), so those shards load from RAM rather than a slow single CephFS stream.
+8. **Model Reload (`model-prefetch`):**
+   - When a model loads from the PVC, `model-prefetch` reads the remaining files across 4 parallel streams into RAM (skipped if model size exceeds 50% of pod memory).
+   - Otherwise, it stays idle with zero memory or storage usage.
 
 #### Resume Flow Diagram
 
@@ -447,11 +456,11 @@ flowchart LR
     S3[("S3 Object Storage<br/>airuntime-snapshots bucket")]
 
     U -->|"1. POST /resume"| AS
-    AS -->|"2. validate Paused,<br/>load snapshot record"| DB
+    AS -->|"2. verify Paused, load GPU config<br/>+ snapshot URI & sha256"| DB
     AS -->|"3. reserve matching GPU"| INV
-    AS -->|"4. patch spec.paused = false,<br/>spec.restore (snapshot ID, URI, sha256)<br/>(returns 202 Resuming)"| CR
+    AS -->|"4. patch AIRuntime CR:<br/>paused = false, spec.restore<br/>(returns 202 Resuming)"| CR
     CR -->|"5. operator watches,<br/>sees spec.restore"| AO
-    AO -->|"6. create restore pod<br/>(GPU claim, fs-image-path,<br/>CSI volume, same PVC)"| RP
+    AO -->|"6. create restore pod from CR<br/>(GPU claim, PVC, fs-image-path, ckpt-gate)"| RP
     RP -->|"7. pod bound to<br/>target GPU node"| KL
     S3 -->|"9. download snapshot"| CSI
     R11 -->|"12. pod Ready"| AO
@@ -551,6 +560,7 @@ After the filesystem snapshot is uploaded to S3, the pod is deleted and the GPU 
 | `401` | `unauthorized` | The request is not authenticated or authorized. |
 | `404` | `not_found` | The specified AIRuntime does not exist in the requested project. |
 | `500` | `internal_server_error` | An unexpected error occurred while processing the request. |
+
 ## 2. Resume AIRuntime
 
 Initiates the resume operation for a paused AIRuntime.
