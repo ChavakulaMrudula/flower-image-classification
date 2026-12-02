@@ -37,10 +37,10 @@ configuration across resume.
 AIRuntime pause and resume uses the existing snapshot reconciler (`snapshotType: filesystem`)
 and Checkpoint CSI driver. On **Pause**, the container's RootFS layer is captured and
 uploaded to S3 before the pod is deleted. On **Resume**, the Checkpoint CSI driver pulls
-that snapshot from S3 onto **any available node** with a compatible GPU, so a paused
+that snapshot from S3 onto **any available node** with a matching GPU, so a paused
 runtime is not tied to the node it originally ran on.
 
-The architecture is structured around three components:
+The architecture is structured around two components:
 
 - **SnapshotJob CR and SnapshotJobReconciler (`sandbox-sr-operator`):** The `SnapshotJob`
   is a Kubernetes Custom Resource (`snapshotjobs.sandbox.neevcloud.com`), executed on the
@@ -48,16 +48,6 @@ The architecture is structured around three components:
   On pause, it runs `runsc fscheckpoint` on `/` and `/workspace` without capturing CPU RAM
   or GPU memory, verifies the capture is not empty, compresses it to `.tar.zst` and
   uploads it to S3. If any step fails, the workload is left running untouched.
-- **BuildDescriptor:** A metadata document recording what the filesystem must be restored
-  onto. It is created in two steps during pause:
-  1. **Pod Specs (by `airuntime-service`):** the container image (pinned by digest),
-     CPU/memory limits, entrypoint command and attached volumes.
-  2. **Node facts (by `sandbox-sr-operator`):** the `runsc` version that took the
-     capture, the GPU model and the GPU count.
-
-  **On Resume:** `airuntime-service` reads this descriptor from the database *before*
-  placing any reservation, to pick a node with a compatible GPU and `runsc` build. The
-  restore pod is rebuilt from the same image digest.
 - **Checkpoint CSI driver (`checkpoint.csi.neev.io`):** On resume, downloads the snapshot
   from S3, verifies its sha256, and provides it on the node before the container starts.
 
@@ -95,13 +85,6 @@ flowchart LR
     S3 -.->|"Downloads snapshot when scheduled"| CSI
 ```
 
-### What Is Preserved
-
-| Preserved on resume | Lost on resume (starts fresh) |
-|---|---|
-| RootFS: installed binaries, applications, system libraries, Python packages, configuration files | Running processes |
-| CephFS PVC (`/workspace`): workspace files, model cache, training checkpoints | CPU RAM |
-| Runtime identity: name, ports, plan, template, GPU count | GPU memory: model weights, KV cache, tensors |
 
 ### Eligibility and Pre-requisites
 
@@ -204,8 +187,6 @@ Step by step:
 4. **50% memory guard.** Before reading, the model's total size is checked against the
    pod's memory limit. A model larger than **50%** of the limit is skipped, to keep RAM
    headroom and avoid OOM kills.
-5. Each model is read once per pod. Nothing is stored in the database.
-
 ---
 
 ### Pause Flow
@@ -254,14 +235,13 @@ When a user triggers Pause (`POST .../airuntimes/{id}/pause`), the runtime is pa
 6. **Upload to S3 & SnapshotJob Ready:**
    Compresses the capture with `zstd` to `.tar.zst` and uploads it to S3 bucket
    `airuntime-snapshots` (10.44–14.93 s in the PoC). Updates the `SnapshotJob` to `Ready`
-   with `storageURI`, size, `sha256`, `runsc` version and GPU model.
+   with `storageURI`, size, and `sha256`.
 7. **Pod Deletion, Database Record & Teardown:**
    - `airuntime-operator` sees `SnapshotJob` `Ready`, deletes the pod and GPU claim to
      release the physical GPU, and updates the `AIRuntime` phase to `Paused`. Compute
      billing stops ($0.00).
-   - `airuntime-service` sees `Paused` phase, saves the S3 URI, size, sha256 and
-     `build_descriptor` JSON (pod specifications + node facts) into the snapshot record in
-     `airuntime_snapshots`, and sets its status to `ready`.
+   - `airuntime-service` sees `Paused` phase, saves the S3 URI, size, and sha256 into the
+     snapshot record in `airuntime_snapshots`, and sets its status to `ready`.
 
 ```mermaid
 %%{init: {"flowchart": {"nodeSpacing": 60, "rankSpacing": 90, "padding": 20}}}%%
@@ -303,11 +283,11 @@ flowchart LR
     AO -->|"5. create SnapshotJob<br/>(stored in API server)"| SJ
     SJ -->|"6. agent watches,<br/>claims job for its node"| AG
     C8 -->|"9. zstd + upload"| S3
-    AG -->|"10. update SnapshotJob Ready<br/>(URI, size, sha256, runsc version, GPU model)"| SJ
+    AG -->|"10. update SnapshotJob Ready<br/>(URI, size, sha256)"| SJ
     SJ -->|"11. operator sees Ready"| AO
     AO -->|"12. delete pod + GPU claim,<br/>phase Paused"| CR
     CR -->|"13. status sync: Paused"| AS
-    AS -->|"14. save build_descriptor,<br/>stop compute billing"| DB
+    AS -->|"14. mark snapshot ready,<br/>stop compute billing"| DB
 ```
 
 #### Pause Failure
@@ -375,9 +355,9 @@ flowchart LR
 
 When a user triggers Resume (`POST .../airuntimes/{id}/resume`), the runtime is restored as follows:
 
-1. **User Request & Validation:** The customer calls `/resume`. `airuntime-service` checks permissions, verifies the runtime is in `Paused` phase, and loads the active snapshot record (object storage URI, sha256 checksum, size, `snapshot_type`, and `build_descriptor`).
+1. **User Request & Validation:** The customer calls `/resume`. `airuntime-service` checks permissions, verifies the runtime is in `Paused` phase, and loads the active snapshot record (object storage URI, sha256 checksum, size, and `snapshot_type`).
 
-2. **Compatibility Check & GPU Reservation:** `airuntime-service` compares the snapshot's `build_descriptor` with regional inventory to find a node with a free GPU of the same model and a compatible `runsc` build. It reserves the GPU on the target node via `inventory-service` and transitions runtime phase to `Resuming`.
+2. **GPU Reservation:** `airuntime-service` reserves the runtime's configured GPU count and model on an available node via `inventory-service` and transitions runtime phase to `Resuming`.
 
 3. **Spec Patch via Kubernetes API Server (`airuntime-service`):** `airuntime-service` patches the runtime's `AIRuntime` CR in the Kubernetes API Server of the region's data-plane cluster (fields in `spec`, not labels). The patch sets:
    - `spec.paused = false`;
@@ -399,7 +379,7 @@ When a user triggers Resume (`POST .../airuntimes/{id}/resume`), the runtime is 
 
    The updated CR is saved in the Kubernetes API Server, where `airuntime-operator` watches it. `airuntime-service` then returns `202 Resuming` to the customer.
 
-4. **Pod Creation & Resource/Gate Attachment (`airuntime-operator`):** `airuntime-operator` watches the `AIRuntime` CR from the API server. Upon seeing `spec.restore` set, it builds the restore pod from the same image digest, attaches the GPU resource claim and CephFS PVC, adds the gVisor filesystem restore annotation (`dev.gvisor.internal.restore.fs-image-path`), and injects the Checkpoint CSI gate volume (`ckpt-gate`):
+4. **Pod Creation & Resource/Gate Attachment (`airuntime-operator`):** `airuntime-operator` watches the `AIRuntime` CR from the API server. Upon seeing `spec.restore` set, it builds the restore pod from the runtime's template image, attaches the GPU resource claim and CephFS PVC, adds the gVisor filesystem restore annotation (`dev.gvisor.internal.restore.fs-image-path`), and injects the Checkpoint CSI gate volume (`ckpt-gate`):
 
    ```yaml
    metadata:
@@ -468,7 +448,7 @@ flowchart LR
 
     U -->|"1. POST /resume"| AS
     AS -->|"2. validate Paused,<br/>load snapshot record"| DB
-    AS -->|"3. check build_descriptor,<br/>reserve GPU"| INV
+    AS -->|"3. reserve matching GPU"| INV
     AS -->|"4. patch spec.paused = false,<br/>spec.restore (snapshot ID, URI, sha256)<br/>(returns 202 Resuming)"| CR
     CR -->|"5. operator watches,<br/>sees spec.restore"| AO
     AO -->|"6. create restore pod<br/>(GPU claim, fs-image-path,<br/>CSI volume, same PVC)"| RP
@@ -657,7 +637,6 @@ After the filesystem is restored, the container starts on the new GPU and passes
 | HTTP Status | Error Code | Description |
 |---|---|---|
 | `400` | `invalid_status` | The AIRuntime is not in the `Paused` state. |
-| `400` | `snapshot_incompatible` | No node in the region has the required GPU model and a `runsc` build that can apply the snapshot. |
 | `400` | `insufficient_resources` | No matching GPU resources are currently available. The AIRuntime remains paused and can be resumed when resources become available. |
 | `401` | `unauthorized` | The request is not authenticated or authorized. |
 | `404` | `not_found` | The specified AIRuntime does not exist in the requested project. |
@@ -680,7 +659,6 @@ CREATE TABLE airuntime_snapshots (
     storage_uri TEXT,                     -- set when ready
     size_bytes BIGINT,                    -- set when ready
     sha256 TEXT,                          -- set when ready
-    build_descriptor JSONB,               -- set when ready
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -689,22 +667,21 @@ CREATE INDEX idx_airuntime_snapshots_airuntime_id ON airuntime_snapshots(airunti
 ```
 
 - **Snapshot type:** records whether the snapshot is `filesystem` (used in v1) or a future full CPU/GPU memory snapshot, so resume restores it with the matching mode.
-- **Status:** a record is created `pending` when the pause is accepted. It becomes `ready` when the snapshot is uploaded, with `storage_uri`, `size_bytes`, `sha256` and `build_descriptor` filled in, or `failed` when the pause fails, with only `failure_reason` set. These columns are nullable because a failed attempt has no snapshot.
+- **Status:** a record is created `pending` when the pause is accepted. It becomes `ready` when the snapshot is uploaded, with `storage_uri`, `size_bytes`, and `sha256` filled in, or `failed` when the pause fails, with only `failure_reason` set. These columns are nullable because a failed attempt has no snapshot.
 - **Failure reason:** the reason a pause failed is stored only here, in `failure_reason`. It is not stored on the runtime.
 
 **Example: how one snapshot record is filled** (size from the PoC vLLM snapshot; hashes are illustrative)
 
-| Request / event | id | airuntime_id | name | snapshot_type | status | failure_reason | storage_uri | size_bytes | sha256 | build_descriptor | created_at | updated_at |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `POST /pause` accepted | `9f1c...` | `a1b2...` | `snap-my-vllm-runtime-pause` | `filesystem` | `pending` | `NULL` | `NULL` | `NULL` | `NULL` | `NULL` | `10:00:00` | `10:00:00` |
-| Pause succeeded | `9f1c...` | `a1b2...` | `snap-my-vllm-runtime-pause` | `filesystem` | `ready` | `NULL` | `s3://airuntime-snapshots/.../sj-9f1c.tar.zst` | 45.59 MB | `3a7bd3e2...` | `{"image": "...@sha256:...", "runscVersion": "runsc-20261109", "gpuModel": "RTX 5090", "gpuCount": 1, ...}` | `10:00:00` | `10:00:15` |
-| Pause failed (upload) | `9f1c...` | `a1b2...` | `snap-my-vllm-runtime-pause` | `filesystem` | `failed` | `store_failed` | `NULL` | `NULL` | `NULL` | `NULL` | `10:00:00` | `10:00:15` |
-| Resume failed | `9f1c...` | `a1b2...` | `snap-my-vllm-runtime-pause` | `filesystem` | `ready` | `resume_failed` | `s3://airuntime-snapshots/.../sj-9f1c.tar.zst` | 45.59 MB | `3a7bd3e2...` | `{"image": "...@sha256:...", ...}` | `10:00:00` | `12:05:00` |
-| Resume succeeded | record deleted | | | | | | | | | | | |
+| Request / event | id | airuntime_id | name | snapshot_type | status | failure_reason | storage_uri | size_bytes | sha256 | created_at | updated_at |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| `POST /pause` accepted | `9f1c...` | `a1b2...` | `snap-my-vllm-runtime-pause` | `filesystem` | `pending` | `NULL` | `NULL` | `NULL` | `NULL` | `10:00:00` | `10:00:00` |
+| Pause succeeded | `9f1c...` | `a1b2...` | `snap-my-vllm-runtime-pause` | `filesystem` | `ready` | `NULL` | `s3://airuntime-snapshots/.../sj-9f1c.tar.zst` | 45.59 MB | `3a7bd3e2...` | `10:00:00` | `10:00:15` |
+| Pause failed (upload) | `9f1c...` | `a1b2...` | `snap-my-vllm-runtime-pause` | `filesystem` | `failed` | `store_failed` | `NULL` | `NULL` | `NULL` | `10:00:00` | `10:00:15` |
+| Resume failed | `9f1c...` | `a1b2...` | `snap-my-vllm-runtime-pause` | `filesystem` | `ready` | `resume_failed` | `s3://airuntime-snapshots/.../sj-9f1c.tar.zst` | 45.59 MB | `3a7bd3e2...` | `10:00:00` | `12:05:00` |
+| Resume succeeded | record deleted | | | | | | | | | | |
 
 A pause ends as either `ready` or `failed`, never both. A `ready` record is deleted only after a successful resume.
 - **Automatic Cleanup (`ON DELETE CASCADE`):** If the customer deletes the AIRuntime, all associated snapshots are automatically pruned.
-- **Fast Pre-check:** `build_descriptor` stores the image digest, `runsc` version and GPU model for compatibility validation during resume, before any GPU is reserved.
 
 ---
 
