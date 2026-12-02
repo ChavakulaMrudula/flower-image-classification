@@ -107,17 +107,17 @@ and memory start fresh.
 
 The CephFS PVC (`NEEV_WORKSPACE_DIR`) holds the user's files and every template's model
 and package caches. It is kept across pause and never copied into the snapshot, so the
-snapshot stays small (45.59–164.25 MB in the PoC, with 15.23 GB of models on the PVC).
+snapshot stays small.
 
 Because models stay on CephFS, nothing is downloaded again on resume, but the model files
 must be read back from CephFS when the model is loaded. Frameworks read these files one
 after another over a single stream at about 55.5 MB/s, so a resumed runtime can take
 longer to load its model than a cold start that downloads it. To fix this, a small background
 program runs inside the runtime. When the user starts loading a
-model, it reads the model's files 4 at a time instead of one by one, which is about twice
-as fast (104.4–125.7 MB/s). The files are then already in memory when the framework
-needs them, and the model loads faster than in a cold start. If the user does not load a
-model, the program stays idle and uses no memory.
+model, it reads the model's files in parallel across multiple streams instead of one by one,
+increasing read throughput (**104.4–125.7 MB/s**). The files are then already in
+memory when the framework needs them, and the model loads faster than in a cold start. If the
+user does not load a model, the program stays idle and uses no memory.
 
 #### Part 1: Filesystem Capture (`runsc fscheckpoint`)
 
@@ -152,8 +152,8 @@ and frameworks read them one at a time over a single CephFS connection. This rea
 **55.5 MB/s**, so loading a model from the PVC can take longer than a cold start that
 downloads it from the internet.
 
-**What the PoC showed.** Reading all the shards at the same time, with 4 parallel
-streams, raised the read speed to **104.4–125.7 MB/s**, about twice as fast. With the
+**What the PoC showed.** Reading the shards at the same time across parallel
+streams raised the read speed from **55.5 MB/s** to **104.4–125.7 MB/s**. With the
 shards read this way before loading, resume became faster than a cold start.
 
 **Implementation.** `airuntime-operator` adds a new volume to every runtime pod that has a
@@ -163,8 +163,8 @@ background program starts running.
 This program watches the processes running in the container: every 2 seconds it looks at
 which files each process has opened. On resume, when the user tries to load a model stored
 on the PVC, the framework opens the model's first file, and the program sees it. It then
-finds the other files of the same model and reads all of them from the PVC into RAM with
-4 parallel streams, so the framework finds them already in RAM and the model loads
+finds the other files of the same model and reads all of them from the PVC into RAM across
+parallel streams, so the framework finds them already in RAM and the model loads
 faster. Until a model is loaded, the program reads nothing. It does not load all the
 cached files into RAM at resume, because that would waste RAM if the user does not load a
 model.
@@ -172,13 +172,13 @@ model.
 Step by step:
 
 1. **Idle watcher.** The program runs in the background in every AIRuntime pod
-   that has a PVC (`NEEV_WORKSPACE_DIR`). Every 2 s it checks `/proc/<pid>/fd` and
-   `/proc/<pid>/maps`. While no model is loaded it reads nothing from storage and uses no
-   memory for cache.
+   that has a PVC (`NEEV_WORKSPACE_DIR`). Every 2 s it checks the running processes in the
+   container. While no model is loaded it reads nothing from storage and uses no memory for
+   cache.
 2. **Load detection.** When a process starts reading a model file stored on the PVC, the
    watcher notices it and finds all the other files that belong to the same model.
-3. **4-stream read.** It reads the model's files from the PVC into RAM with **4 parallel
-   streams**, so the framework finds them already in memory.
+3. **Parallel stream read.** It reads the model's files from the PVC into RAM across
+   **multiple parallel streams**, so the framework finds them already in memory.
 4. **50% memory guard.** Before reading, the model's total size is checked against the
    pod's memory limit. A model larger than **50%** of the limit is skipped, to keep RAM
    headroom and avoid OOM kills.
@@ -407,7 +407,7 @@ When a user triggers Resume (`POST .../airuntimes/{id}/resume`), the runtime is 
    - Once `Ready`, phase moves to `Running`, compute billing restarts, and the S3 snapshot and DB record are deleted.
 
 8. **Model Reload (`model-prefetch`):**
-   - When a model loads from the PVC, `model-prefetch` reads the remaining files across 4 parallel streams into RAM (skipped if model size exceeds 50% of pod memory).
+   - When a model loads from the PVC, `model-prefetch` reads the remaining files across parallel streams into RAM (skipped if model size exceeds 50% of pod memory).
    - Otherwise, it stays idle with zero memory or storage usage.
 
 #### Resume Flow Diagram
