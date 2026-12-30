@@ -191,6 +191,56 @@ A pause can fail after `POST /pause` is accepted. The model then goes back to `r
 | `timeout` | The `SnapshotJob` is not `Ready` within 10 minutes of the pause | Pause timed out before the model's state was saved. The model is still running. Please retry. |
 | `insufficient_memory_headroom` | The node does not have enough memory to take the checkpoint | Pause failed because there was not enough memory to save the model's state. The model is still running. Please retry later; contact support if this keeps happening. |
 
+**Pause failure flow**
+
+```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 60, "rankSpacing": 90, "padding": 20}}}%%
+flowchart LR
+    U["Customer"]:::store
+
+    subgraph CP["Control Plane (CP)"]
+        direction TB
+        AS["aimodels-service"]:::cp
+        DB[("aimodels-service DB<br/>aimodels,<br/>aimodel_snapshots")]:::store
+    end
+
+    subgraph DP["Data Plane (DP - Regional Kubernetes Cluster)"]
+        direction LR
+        SJ["SnapshotJob"]:::dp
+
+        subgraph Node["GPU node (pod and GPU are kept)"]
+            direction TB
+            AG["sr-agent"]:::dp
+            X1["Checkpoint or upload fails"]:::fail
+            X2["Partial checkpoint removed"]:::dp
+            X3["CUDA restored<br/>(GPU attached again)"]:::dp
+            X4["Weights loaded from S3<br/>(new empty KV cache)"]:::dp
+            X5["vLLM serving again<br/>(test prompt passed)"]:::dp
+            AG -->|"5. pause, sleep,<br/>checkpoint, upload"| X1
+            X1 -->|"6. clean up"| X2
+            X2 -->|"8. restore and unlock"| X3
+            X3 -->|"9. wake up and<br/>reload weights"| X4
+            X4 -->|"10. resume vLLM,<br/>send test prompt"| X5
+        end
+    end
+
+    U -->|"1. POST /pause"| AS
+    AS -->|"2. check model is ready,<br/>status pausing<br/>(returns 202)"| DB
+    AS -->|"3. create snapshot record (pending)<br/>and SnapshotJob"| SJ
+    SJ -->|"4. sr-agent picks up the job"| AG
+    AG -->|"7. job Failed<br/>(error code)"| SJ
+    X5 -->|"11. model is healthy"| AS
+    AS -->|"12. snapshot record failed,<br/>status ready, save error message"| DB
+    AS -->|"13. show error in console,<br/>email organization owners"| U
+
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+    classDef fail fill:#fdecea,stroke:#c62828,color:#5f1515
+```
+
+**Pause states**
+
 ```mermaid
 %%{init: {"themeVariables": {"fontSize": "18px"}}}%%
 stateDiagram-v2
