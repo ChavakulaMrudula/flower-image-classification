@@ -121,24 +121,24 @@ flowchart LR
             V3["vLLM pod sleeps<br/>(weights and KV cache dropped)"]:::dp
             V4["CUDA checkpoint<br/>(CUDA memory to CPU,<br/>GPU detached)"]:::dp
             V5["gVisor checkpoint<br/>(vLLM process to node disk)"]:::dp
-            AG -->|"3. finish requests,<br/>then sleep level 2"| V3
-            V3 -->|"4. lock and checkpoint"| V4
-            V4 -->|"5. runsc checkpoint"| V5
+            AG -->|"5. finish requests,<br/>then sleep level 2"| V3
+            V3 -->|"6. lock and checkpoint"| V4
+            V4 -->|"7. runsc checkpoint"| V5
         end
     end
 
     S3[("S3 Object Storage<br/>aimodel-snapshots bucket")]:::star
 
-    U -->|"1a. POST /pause"| AS
-    AS -->|"1b. check model is ready,<br/>status pausing<br/>(returns 202)"| DB
-    AS -->|"2a. create snapshot record (pending)<br/>and SnapshotJob"| SJ
-    SJ -->|"2b. agent on the pod's node<br/>picks up the job"| AG
-    V5 -->|"6a. compress and upload"| S3
-    AG -->|"6b. job Ready<br/>(location, size, sha256)"| SJ
-    AS -->|"7a. snapshot record ready,<br/>set stop annotation"| LI
-    LI -->|"7b. delete pod,<br/>release GPU"| Node
-    AS -->|"8a. pause event"| BS
-    AS -->|"8b. status paused"| DB
+    U -->|"1. POST /pause"| AS
+    AS -->|"2. check model is ready,<br/>status pausing<br/>(returns 202)"| DB
+    AS -->|"3. create snapshot record (pending)<br/>and SnapshotJob"| SJ
+    SJ -->|"4. agent on the pod's node<br/>picks up the job"| AG
+    V5 -->|"8. compress and upload"| S3
+    AG -->|"9. job Ready<br/>(location, size, sha256)"| SJ
+    AS -->|"10. snapshot record ready,<br/>set stop annotation"| LI
+    LI -->|"11. delete pod,<br/>release GPU"| Node
+    AS -->|"12. pause event"| BS
+    AS -->|"13. status paused"| DB
 
     classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
     classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
@@ -293,26 +293,26 @@ flowchart LR
             R6["CUDA restore<br/>(attached to the new GPU)"]:::dp
             R7["Weights loaded<br/>(new empty KV cache)"]:::dp
             R8["vLLM pod Ready<br/>(test prompt passed)"]:::dp
-            R4 -->|"5. restore process"| R5
-            R5 -->|"6. restore and unlock<br/>(sr-agent)"| R6
-            R6 -->|"7a. wake up and<br/>reload weights (sr-agent)"| R7
-            R7 -->|"8. resume vLLM,<br/>send test prompt (sr-agent)"| R8
+            R4 -->|"7. restore process"| R5
+            R5 -->|"8. restore and unlock<br/>(sr-agent)"| R6
+            R6 -->|"9. wake up and<br/>reload weights (sr-agent)"| R7
+            R7 -->|"11. resume vLLM,<br/>send test prompt (sr-agent)"| R8
         end
     end
 
     S3C[("S3 Object Storage<br/>aimodel-snapshots bucket")]:::star
     S3W[("S3 Object Storage<br/>validated-models bucket")]:::star
 
-    U -->|"1a. POST /resume"| AS
-    AS -->|"1b. check model is paused,<br/>status resuming,<br/>check credits and weights"| DB
-    AS -->|"2. reserve GPU<br/>(returns 202)"| INV
-    AS -->|"3a. compare versions,<br/>remove stop annotation"| LI
-    LI -->|"3b. create pod"| R4
-    S3C -->|"4. download checkpoint"| R4
-    S3W -->|"7b. stream weights to GPU"| R7
-    R8 -->|"9a. pod Ready"| AS
-    AS -->|"9b. resume event"| BS
-    AS -->|"9c. status ready"| DB
+    U -->|"1. POST /resume"| AS
+    AS -->|"2. check model is paused,<br/>status resuming,<br/>check credits and weights"| DB
+    AS -->|"3. reserve GPU<br/>(returns 202)"| INV
+    AS -->|"4. compare versions,<br/>remove stop annotation"| LI
+    LI -->|"5. create pod"| R4
+    S3C -->|"6. download checkpoint"| R4
+    S3W -->|"10. stream weights to GPU"| R7
+    R8 -->|"12. pod Ready"| AS
+    AS -->|"13. resume event"| BS
+    AS -->|"14. status ready"| DB
 
     classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
     classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
