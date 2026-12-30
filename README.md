@@ -72,36 +72,7 @@ Pause and resume are an option the user enables while creating the model deploym
 
 ## Design
 
-### Architecture
-
-```mermaid
-flowchart LR
-    U["customer"]:::store
-    A["aimodels-service<br/>API and reconciler"]:::cp
-    B["billing-service"]:::cp
-    I["inventory-service"]:::cp
-    K["KServe<br/>LLMInferenceService"]:::dp
-    G["sr-agent<br/>checkpoint and restore"]:::dp
-    P["vLLM pod<br/>on GPU"]:::dp
-    C["checkpoint CSI driver"]:::dp
-    S[("S3<br/>weights and checkpoints")]:::star
-    U -->|"pause, resume"| A
-    A -->|"pause, resume events"| B
-    A -->|"reserve GPU"| I
-    A -->|"stop annotation"| K
-    A -->|"SnapshotJob"| G
-    K --> P
-    G -->|"sleep, CUDA, gVisor"| P
-    G -->|"upload checkpoint"| S
-    S -->|"download checkpoint"| C
-    C --> P
-    S -->|"load weights"| P
-
-    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
-    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
-    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
-    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
-```
+### What is saved and restored
 
 | State | On pause | On resume |
 |---|---|---|
