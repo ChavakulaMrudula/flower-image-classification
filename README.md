@@ -118,12 +118,14 @@ flowchart LR
         subgraph Node["GPU node"]
             direction TB
             AG["sr-agent"]:::dp
-            V3["vLLM pod sleeps<br/>(weights and KV cache dropped)"]:::dp
+            V2["vLLM paused<br/>(running requests finished,<br/>no new requests)"]:::dp
+            V3["vLLM asleep<br/>(weights and KV cache dropped)"]:::dp
             V4["CUDA checkpoint<br/>(CUDA memory to CPU,<br/>GPU detached)"]:::dp
             V5["gVisor checkpoint<br/>(vLLM process to node disk)"]:::dp
-            AG -->|"5. finish requests,<br/>then sleep level 2"| V3
-            V3 -->|"6. lock and checkpoint"| V4
-            V4 -->|"7. runsc checkpoint"| V5
+            AG -->|"5. pause vLLM"| V2
+            V2 -->|"6. sleep level 2"| V3
+            V3 -->|"7. lock and checkpoint"| V4
+            V4 -->|"8. runsc checkpoint"| V5
         end
     end
 
@@ -133,12 +135,12 @@ flowchart LR
     AS -->|"2. check model is ready,<br/>status pausing<br/>(returns 202)"| DB
     AS -->|"3. create snapshot record (pending)<br/>and SnapshotJob"| SJ
     SJ -->|"4. sr-agent picks up the job"| AG
-    V5 -->|"8. compress and upload"| S3
-    AG -->|"9. job Ready<br/>(location, size, sha256)"| SJ
-    AS -->|"10. snapshot record ready,<br/>set stop annotation"| LI
-    LI -->|"11. delete pod,<br/>release GPU"| Node
-    AS -->|"12. pause event"| BS
-    AS -->|"13. status paused"| DB
+    V5 -->|"9. compress and upload"| S3
+    AG -->|"10. job Ready<br/>(location, size, sha256)"| SJ
+    AS -->|"11. snapshot record ready,<br/>set stop annotation"| LI
+    LI -->|"12. delete pod,<br/>release GPU"| Node
+    AS -->|"13. pause event"| BS
+    AS -->|"14. status paused"| DB
 
     classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
     classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
@@ -148,7 +150,7 @@ flowchart LR
 
 1. **User request and validation:** The user calls `POST /pause`. `aimodels-service` checks that pause is enabled for the model (`persist_model_state = true`), the model is `ready`, and no benchmark is running. It then sets the status to `pausing` and returns `202`. If the same request is sent again, no second pause is started.
 2. **SnapshotJob creation:** `aimodels-service` adds a snapshot record with status `pending` to the database and creates a `SnapshotJob` for the model's pod. `sr-agent`, which runs on the same GPU node as the pod, picks up the job and starts the checkpoint.
-3. **Prepare vLLM:** `sr-agent` calls vLLM to finish the running requests, for at most 60 seconds, and then puts it to sleep. Sleep level 2 drops the model weights and the KV cache from GPU memory.
+3. **Prepare vLLM:** `sr-agent` first pauses vLLM, which waits up to 60 seconds for the running requests to finish. It then puts vLLM to sleep. Sleep level 2 drops the model weights and the KV cache from GPU memory.
    ```http
    POST /pause?mode=wait
    POST /sleep?level=2
