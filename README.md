@@ -215,12 +215,12 @@ flowchart LR
             X2["Partial checkpoint removed"]:::dp
             X3["CUDA restored<br/>(GPU attached again)"]:::dp
             X4["Weights loaded from S3<br/>(new empty KV cache)"]:::dp
-            X5["vLLM serving again<br/>(test prompt passed)"]:::dp
+            X5["Model left in<br/>running state"]:::dp
             AG -->|"5. pause, sleep,<br/>checkpoint, upload"| X1
             X1 -->|"6. clean up"| X2
-            X2 -->|"8. restore and unlock"| X3
-            X3 -->|"9. wake up and<br/>reload weights"| X4
-            X4 -->|"10. resume vLLM,<br/>send test prompt"| X5
+            X2 -->|"7. restore and unlock"| X3
+            X3 -->|"8. wake up and<br/>reload weights"| X4
+            X4 -->|"9. resume vLLM,<br/>send test prompt"| X5
         end
     end
 
@@ -228,8 +228,8 @@ flowchart LR
     AS -->|"2. check model is ready,<br/>status pausing<br/>(returns 202)"| DB
     AS -->|"3. create snapshot record (pending)<br/>and SnapshotJob"| SJ
     SJ -->|"4. sr-agent picks up the job"| AG
-    AG -->|"7. job Failed<br/>(error code)"| SJ
-    X5 -->|"11. model is healthy"| AS
+    X5 -->|"10. sr-agent marks job Failed<br/>(error code)"| SJ
+    SJ -->|"11. sees job Failed,<br/>checks the model works"| AS
     AS -->|"12. snapshot record failed,<br/>status ready, save error message"| DB
     AS -->|"13. show error in console,<br/>email organization owners"| U
 
@@ -288,9 +288,9 @@ stateDiagram-v2
 
     state "Pause failed" as F1
     F1 : aimodels status = pausing
-    F1 : aimodel_snapshots status = failed
-    F1 : SnapshotJob = Failed
-    F1 : vLLM pod = being brought back
+    F1 : aimodel_snapshots status = pending
+    F1 : SnapshotJob = Running
+    F1 : vLLM pod = being brought back by sr-agent
     F1 : GPU = allocated
     F1 : Billing = on
 
@@ -310,7 +310,7 @@ stateDiagram-v2
     P5 --> [*] : final state = paused (pause succeeded)
 
     P3 --> F1 : F1. checkpoint or upload failed, or took over 10 minutes
-    F1 --> F2 : F2. model healthy again, user emailed (aimodels-service)
+    F1 --> F2 : F2. model is back, job Failed (sr-agent), user emailed (aimodels-service)
     F2 --> [*] : final state = ready (pause failed)
 
     classDef ok fill:#e8f5e9,stroke:#2e7d32
@@ -765,7 +765,7 @@ The reconciler reads KServe's `Ready` condition, which is misleading around a pa
 
 | Status | Rule |
 |---|---|
-| `pausing` | Ignore `Ready`: it can still be `True` from before the stop. Wait for the pods to go. If the checkpoint failed, wait for the model to be healthy and set `ready` |
+| `pausing` | Ignore `Ready`: it can still be `True` from before the stop. Wait for the pods to go. If the `SnapshotJob` is `Failed` or times out, set `ready` only after the model answers a test prompt. If it does not, delete the pod so that KServe starts a new one |
 | `paused` | Ignore `Ready`: it is `False` with reason `Stopped`. Never mark the deployment `failed` |
 | `resuming` | `True` means `ready`. `False` means keep waiting, up to 30 minutes from `resume_requested_at` |
 
