@@ -102,7 +102,7 @@ flowchart LR
 
     subgraph CP["Control Plane (CP)"]
         direction TB
-        AS["aimodels-service<br/>(API and reconciler)"]:::cp
+        AS["aimodels-service"]:::cp
         DB[("aimodels-service DB<br/>aimodels,<br/>aimodel_snapshots")]:::store
         BS["billing-service"]:::cp
     end
@@ -277,7 +277,7 @@ flowchart LR
     subgraph CP["Control Plane (CP)"]
         direction TB
         INV["inventory-service"]:::cp
-        AS["aimodels-service<br/>(API and reconciler)"]:::cp
+        AS["aimodels-service"]:::cp
         DB[("aimodels-service DB<br/>aimodels,<br/>aimodel_snapshots")]:::store
         BS["billing-service"]:::cp
     end
