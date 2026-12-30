@@ -132,7 +132,7 @@ flowchart LR
     U -->|"1. POST /pause"| AS
     AS -->|"2. check model is ready,<br/>status pausing<br/>(returns 202)"| DB
     AS -->|"3. create snapshot record (pending)<br/>and SnapshotJob"| SJ
-    SJ -->|"4. agent on the pod's node<br/>picks up the job"| AG
+    SJ -->|"4. sr-agent picks up the job"| AG
     V5 -->|"8. compress and upload"| S3
     AG -->|"9. job Ready<br/>(location, size, sha256)"| SJ
     AS -->|"10. snapshot record ready,<br/>set stop annotation"| LI
