@@ -220,7 +220,7 @@ flowchart LR
             X1 -->|"6. clean up"| X2
             X2 -->|"7. restore and unlock"| X3
             X3 -->|"8. wake up and<br/>reload weights"| X4
-            X4 -->|"9. resume vLLM,<br/>send test prompt"| X5
+            X4 -->|"9. resume vLLM"| X5
         end
     end
 
@@ -348,7 +348,7 @@ flowchart LR
             R4 -->|"7. restore process"| R5
             R5 -->|"8. restore and unlock<br/>(sr-agent)"| R6
             R6 -->|"9. wake up and<br/>reload weights (sr-agent)"| R7
-            R7 -->|"11. resume vLLM,<br/>send test prompt (sr-agent)"| R8
+            R7 -->|"11. resume vLLM (sr-agent)"| R8
         end
     end
 
