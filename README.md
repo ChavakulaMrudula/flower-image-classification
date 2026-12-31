@@ -368,8 +368,8 @@ flowchart LR
     classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
 ```
 
-1. **User request and validation:** The user calls `POST /resume`. `aimodels-service` checks that the model is `paused` and sets the status to `resuming`. If the same request is sent again, no second resume is started. It then checks that the organization has enough credits for one hour and that the model weights are still in S3 ([Checking the weights in S3](#checking-the-weights-in-s3)).
-2. **GPU reservation:** `aimodels-service` reserves a GPU of the same type and count in `inventory-service`, and replaces the `ResourceClaimTemplate` and node selector to match. Kubernetes creates the `ResourceClaim` for the new pod from this template. The model may get a different GPU than before. It then returns `202`. If a check in step 1 or 2 fails, the status goes back to `paused`, and the error is returned to the user.
+1. **User request and validation:** The user calls `POST /resume`. `aimodels-service` checks that the model is `paused` and sets the status to `resuming`. If the same request is sent again, no second resume is started. It then checks that the organization has enough credits for one hour and that the model weights are still in S3.
+2. **GPU reservation:** `aimodels-service` reserves a GPU of the same type and count in `inventory-service`, and updates the GPU settings of the model to match. The model may get a different GPU than before. It then returns `202`. If a check in step 1 or 2 fails, the status goes back to `paused`, and the error is returned to the user.
 3. **Pod creation:** `aimodels-service` compares the gVisor class, driver version and image digest saved with the checkpoint with those of the new pod. If they match, it adds the restore annotation and the checkpoint volume. It then removes KServe's stop annotation, and KServe creates the pod from the same `LLMInferenceService` and template. The pod must have the same shape as before, because a checkpoint cannot be restored into a different one.
 4. **Checkpoint download:** The checkpoint CSI driver downloads the checkpoint from S3 to the node and verifies its `sha256`. The container cannot start before this is done.
 5. **gVisor restore:** gVisor restores the CPU memory and container files. The vLLM process is back, but it is still asleep and has no weights.
@@ -491,16 +491,6 @@ stateDiagram-v2
 If only the checkpoint cannot be restored, a new vLLM process starts and the resume continues. No error is shown and no email is sent. It is logged and counted in metrics.
 
 Requests that are rejected before the resume starts, for example for low credits or no free GPU, return the errors in Appendix A.3. The model stays `paused` and no email is sent.
-
-### Checking the weights in S3
-
-`model_cache.status = ready` says the copy finished once. It does not prove the files are there now. So:
-
-- **On pause**, save the list of files and sizes under `s3://<bucket>/<model_id>/` in the deployment row.
-- **On resume**, list the same prefix and compare. This reads only names and sizes, not the weights.
-- **If a file is missing or has a different size**, return `model_weights_unavailable`, set the `model_cache` row to `pending` so the hydrator copies the model again, and stay `paused`. No GPU is reserved.
-
-If listing the files fails on pause, the pause continues without a list, and resume checks only that the prefix has files.
 
 ### Billing
 
@@ -691,8 +681,7 @@ ALTER TABLE aimodels
     ADD COLUMN IF NOT EXISTS status_reason TEXT,
     ADD COLUMN IF NOT EXISTS pause_requested_at TIMESTAMPTZ,
     ADD COLUMN IF NOT EXISTS paused_at TIMESTAMPTZ,
-    ADD COLUMN IF NOT EXISTS resume_requested_at TIMESTAMPTZ,
-    ADD COLUMN IF NOT EXISTS weights_manifest JSONB;  -- files and sizes in S3 at pause
+    ADD COLUMN IF NOT EXISTS resume_requested_at TIMESTAMPTZ;
 ```
 
 The `status` check constraint also gets `pausing`, `paused` and `resuming`. The statuses go in a new `pkg/status/aimodels.go`, with a test that matches them to the API enum.
