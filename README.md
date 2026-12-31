@@ -504,27 +504,28 @@ Requests that are rejected before the resume starts, for example for low credits
 
 ### Billing
 
-The billing API already accepts `pause` and `resume` events. `usage_airuntime` handles them, but the aimodels processor drops them as unknown.
+The user does not pay for compute while the model is paused or resuming.
 
-- **Pause** stops charging from the time of the pause request, as AIRuntime stop does.
-- **Resume** starts charging when the deployment is `ready`. Loading the model is not charged, and a failed resume is never charged.
-- **While paused**, compute is not charged.
-- **Checkpoints** are not charged. The platform covers their storage, so they need no billing change.
+| Case | Compute charge |
+|---|---|
+| Pause succeeds | Stops from the time of the pause request |
+| Pause fails | Continues, because the model keeps its GPU and goes back to `ready` |
+| Model is `paused` | Not charged |
+| Model is `resuming` | Not charged, including the time to load the model |
+| Resume succeeds | Starts when the model is `ready` |
+| Resume fails | Not charged |
+| Paused model is deleted | The paused time is not charged |
 
-Changes in billing-service, following the `usage_airuntime` queries:
+Checkpoint storage is not charged to the user.
 
-1. Handle `pause` and `resume` in `processAIModelsEvent`.
-2. On pause, keep the time since the last metering run in `unbilled_runtime_ms`. Otherwise those minutes are lost.
-3. On resume, move the metering position to the resume time. Otherwise the paused time is charged.
-4. On delete of a paused row, do not charge from pause to delete. The aimodels delete query does not handle this today.
+**How it works**
 
-Changes in aimodels-service:
+1. `aimodels-service` sends a `pause` or `resume` event to `billing-service`.
+2. The status changes to `paused` or `ready` only after `billing-service` accepts the event. If the event fails, it is sent again with the same event ID, so the user is never charged twice.
+3. On `pause`, `billing-service` charges the usage up to the pause request and then stops the charges.
+4. On `resume`, `billing-service` starts the charges again from the resume time, so the paused time is not included.
 
-1. **Events must not be lost.** Today a failed billing event is only logged. A lost `pause` event would charge a customer for a paused model. So the status moves to `paused` or `ready` only after billing accepts the event, and the next sweep retries it. Retries use the same event ID, built from the deployment ID, the action and the request time.
-2. **Reaching `ready` from `resuming`** sends `resume`, not `create`.
-3. **Delete** sends its billing event for `pausing`, `paused` and `resuming` too. Today it sends it only for `ready`.
-
-**billing-service must be deployed before aimodels-service.** The current version drops the new events, so paused models would still be charged.
+`billing-service` must be deployed before `aimodels-service`, because the current version ignores `pause` and `resume` events for AI models.
 
 ## Appendix A: APIs
 
