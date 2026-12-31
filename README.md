@@ -188,7 +188,7 @@ A pause can fail after `POST /pause` is accepted. The model then goes back to `r
 
 ```mermaid
 %%{init: {"flowchart": {"nodeSpacing": 60, "rankSpacing": 70, "padding": 20}}}%%
-flowchart TB
+flowchart LR
     U["Customer"]:::store
 
     subgraph CP["Control Plane (CP)"]
@@ -316,7 +316,7 @@ stateDiagram-v2
 
 ```mermaid
 %%{init: {"flowchart": {"nodeSpacing": 60, "rankSpacing": 70, "padding": 20}}}%%
-flowchart TB
+flowchart LR
     U["Customer"]:::store
 
     subgraph CP["Control Plane (CP)"]
