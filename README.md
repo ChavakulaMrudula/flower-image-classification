@@ -55,7 +55,7 @@ Pause and resume are an option the user enables while creating the model deploym
 | F4 | Only a running model (status `ready`) that opted in at creation can be paused. Other requests are rejected with a clear error message, except for the duplicates in F3 |
 | F5 | Resume requires enough credits, a free GPU of the same type, and the model weights in S3. If any of these is missing, the request is rejected with a clear error message and the model stays `paused` |
 | F6 | If a pause fails, the model keeps running and its status returns to `ready`. The user sees the reason in the console and gets an email |
-| F7 | If the checkpoint cannot be restored, resume starts a new vLLM process and loads the weights from S3. If the resume still fails, the model stays `paused`. The user sees the reason in the console and gets an email |
+| F7 | If the checkpoint cannot be restored, resume starts a new vLLM process and loads the weights from S3. If the resume still fails, the model stays `paused`. In both cases, the user sees the reason in the console and gets an email |
 | F8 | Pause and resume are not available for deployments that did not opt in, or for Bring your own models. The request is rejected with a clear error message |
 | F9 | `persist_model_state` is set at creation, is `false` by default and cannot be changed later. When enabled, the model runs under gVisor (`runsc`) and can be paused and resumed. When not enabled, it runs under `runc`, and pause and resume are not available |
 
@@ -348,7 +348,7 @@ flowchart LR
     U -->|"1. POST /resume"| AS
     AS -->|"2. check model is paused,<br/>status resuming,<br/>check credits and weights"| DB
     AS -->|"3. reserve GPU of the same type<br/>(returns 202)"| INV
-    AS -->|"4. compare versions,<br/>set GPU and restore details,<br/>remove stop annotation"| LI
+    AS -->|"4. set GPU and restore details,<br/>remove stop annotation"| LI
     LI -->|"5. controller sees<br/>the change"| KC
     KC -->|"6. create pod"| P
     P -->|"7. mount checkpoint"| R4
@@ -370,7 +370,7 @@ flowchart LR
 
 1. **User request and validation:** The user calls `POST /resume`. `aimodels-service` checks that the model is `paused` and sets the status to `resuming`. If the same request is sent again, no second resume is started. It then checks that the organization has enough credits for one hour and that the model weights are still in S3.
 2. **GPU reservation:** `aimodels-service` reserves a GPU of the same type and count in `inventory-service`, and updates the GPU settings of the model to match. The model may get a different GPU than before. It then returns `202`. If a check in step 1 or 2 fails, the status goes back to `paused`, and the error is returned to the user.
-3. **Pod creation:** `aimodels-service` compares the gVisor class, driver version and image digest saved with the checkpoint with those of the new pod. If they match, it adds the restore annotation and the checkpoint volume. It then removes KServe's stop annotation, and KServe creates the pod from the same `LLMInferenceService` and template. The pod must have the same shape as before, because a checkpoint cannot be restored into a different one.
+3. **Pod creation:** `aimodels-service` reads the gVisor class, vLLM image digest and driver version saved in `aimodel_snapshots`. It sets the new pod to use the saved gVisor class and vLLM image, not the latest ones, and adds the restore annotation and the checkpoint volume. It then removes KServe's stop annotation, and KServe creates the pod. The checkpoint is restored only on a node with the saved NVIDIA driver version, because the pod cannot choose its driver. The pod must have the same shape as before, because a checkpoint cannot be restored into a different one.
 4. **Checkpoint download:** The checkpoint CSI driver downloads the checkpoint from S3 to the node and verifies its `sha256`. The container cannot start before this is done.
 5. **gVisor restore:** gVisor restores the CPU memory and container files. The vLLM process is back, but it is still asleep and has no weights.
 6. **CUDA restore:** `sr-agent` runs `cuda-checkpoint` for every CUDA process, which attaches the process to the new GPU.
@@ -388,17 +388,21 @@ flowchart LR
 8. **Health check:** `sr-agent` calls `POST /resume` on vLLM and sends a test prompt. The pod is marked ready only if the answer is correct, because vLLM only logs a warning if some weights are missing.
 9. **Billing and final status:** `aimodels-service` sends the billing `resume` event, releases the GPU reservation and sets the status to `ready`. The user is charged from this point.
 
-**If the versions do not match or any of steps 4 to 8 fails**, the pod is replaced by one that starts a new vLLM process without the saved state and loads the weights from S3. This happens within the same 30-minute limit.
+**If the checkpoint cannot be restored**, a new vLLM process starts without the saved state and loads the weights from S3. This happens within the same 30-minute limit. The versions it uses depend on the reason:
 
-**If the model is not `ready` within 30 minutes**, the pod is stopped, the GPU is released and the status goes back to `paused` ([Resume failures](#resume-failures)).
+- **The saved gVisor version or vLLM image is no longer available:** the new process starts with the latest versions.
+- **The driver version is different, or any of steps 4 to 8 fails:** the new process starts with the same gVisor version and vLLM image as before.
+
+**If the model is not `ready` within 30 minutes**, the pod is stopped, the GPU is released and the status goes back to `paused`.
 
 #### Resume failures
 
-A resume can fail after `POST /resume` is accepted. The model then goes back to `paused`, and the error is shown in the same way: in `status_reason`, in the console and by email.
+A resume can fail after `POST /resume` is accepted. In both cases below, the user sees the message in the console and gets an email.
 
-| Error | When it occurs | Message shown to the user |
-|---|---|---|
-| `resume_timeout` | The model is not `ready` within 30 minutes of the resume | Resume failed because the model did not start in time. The model is paused and you are not charged. Please retry; contact support if this keeps happening. |
+| Error | When it occurs | Status after | Message shown to the user |
+|---|---|---|---|
+| `restore_failed` | The checkpoint cannot be restored, so a new vLLM process is started | `ready` | The model's saved state could not be restored. The model was started again without it and is ready to use. |
+| `resume_timeout` | The model is not `ready` within 30 minutes of the resume | `paused` | Resume failed because the model did not start in time. The model is paused and you are not charged. Please retry; contact support if this keeps happening. |
 
 ```mermaid
 %%{init: {"themeVariables": {"fontSize": "18px"}}}%%
@@ -464,7 +468,7 @@ stateDiagram-v2
     R2 --> N1 : N1. versions differ
     R3 --> N1 : N1. restore failed
     R4 --> N1 : N1. weight load or test prompt failed
-    N1 --> R5 : N2. model healthy, billing accepts resume
+    N1 --> R5 : N2. model healthy, billing accepts resume, user emailed
 
     N1 --> F1 : F1. not ready in 30 minutes, user emailed
     F1 --> [*] : final state = paused (resume failed)
@@ -477,18 +481,24 @@ stateDiagram-v2
     class N1 warn
 ```
 
+**`restore_failed`:**
+
+1. The new vLLM process loads the weights from S3, and the status becomes `ready`. The user is charged from this point.
+2. The message is saved in `status_reason` and stays until the next pause or resume.
+3. The organization owners are emailed once, after the model is `ready`. If the new process also fails to start in time, only the `resume_timeout` email is sent.
+
+**`resume_timeout`:**
+
 1. The reconciler stops the pods and releases the GPU. Compute was never charged.
 2. It sets the status to `paused` and saves the message in `status_reason`. The message stays until the next resume, which clears it.
 3. The checkpoint is kept, so the next resume can use it again.
 4. The organization owners are emailed once, and an `AI Model Resume Failed` audit entry is written.
 
-| Email part | Text |
-|---|---|
-| Subject and headline | AI Model Resume Failed |
-| Summary | AI model '`<name>`' could not be resumed. It is still paused. |
-| Reason | The message from the table above |
-
-If only the checkpoint cannot be restored, a new vLLM process starts and the resume continues. No error is shown and no email is sent. It is logged and counted in metrics.
+| Email part | `restore_failed` | `resume_timeout` |
+|---|---|---|
+| Subject and headline | AI Model Resumed Without Saved State | AI Model Resume Failed |
+| Summary | AI model '`<name>`' is running, but its saved state could not be restored. | AI model '`<name>`' could not be resumed. It is still paused. |
+| Reason | The message from the table above | The message from the table above |
 
 Requests that are rejected before the resume starts, for example for low credits or no free GPU, return the errors in Appendix A.3. The model stays `paused` and no email is sent.
 
@@ -578,7 +588,7 @@ Every API and schema change is an addition. Existing calls and fields keep their
 | CUDA graphs are turned off for users who opt in | Inference can be slower all the time, not only after a resume | It is off by default. Measure it and tell the user in the deploy form |
 | The template changes while a model is paused | The old checkpoint may not fit the new pod | A template in use is never edited or deleted. A change is released as a new template version (Appendix C) |
 | No GPU is free on resume | The customer cannot resume until one is | Clear error, the model stays `paused`. We do not hold a GPU for paused models |
-| Driver or gVisor is upgraded while paused | The checkpoint cannot be restored | Versions are compared first, then the model starts without restoring the saved state |
+| Driver or gVisor is upgraded while paused | A checkpoint can be restored only with the versions it was taken with | Old gVisor versions stay installed, so the pod uses the saved one. If the driver is different, a new vLLM process starts without the saved state |
 | A checkpoint fails | The user cannot pause and keeps paying for the GPU | The model stays running and the user can try again. Failed pauses are counted by reason and alerted on |
 | S3 endpoint or credentials change while paused | Weight reload fails, because the old values are in the checkpoint | The model starts without restoring the saved state, with the new values |
 | Checkpoint storage grows | 3.3 GB per paused model, so 100 paused models use about 330 GB (calculated) | Delete checkpoints after a time limit (open question 1) |
@@ -740,7 +750,7 @@ vLLM reads these only when it starts, so they must be set at **deploy**, not at 
 | `runtimeClassName` for gVisor | `runsc checkpoint` works only on a gVisor container |
 | `cuda-checkpoint` binary mounted | `sr-agent` runs it inside the container |
 
-**Template versions:** each version is a separate template with its own name, such as `aimodels-llm-template-v0-34`. A deployment keeps the version it was created with, and new deployments use the latest one. A template must not be edited or deleted while a deployment uses it.
+**Template versions:** each version is a separate template with its own name, such as `aimodels-llm-template-v0-34`. A deployment keeps the version it was created with, and new deployments use the latest one. A paused deployment moves to the latest version only if its saved versions are no longer available on resume. A template must not be edited or deleted while a deployment uses it.
 
 **Cost of these settings:** CUDA graphs make inference faster, so turning them off can lower speed for the whole life of the deployment, not only around a pause. That is why it is opt-in.
 
@@ -780,10 +790,10 @@ The endpoint URL stays in the database. KServe clears it from its own status whi
 | Deploy an image model with `persist_model_state: true` | `400`, no GPU reserved |
 | Scale to 2 replicas with `persist_model_state: true` | `400`, the model keeps running |
 | Release a new template version while a model is paused, then resume | The pod uses its original template and the checkpoint is restored |
-| Resume when the driver version is different | The checkpoint is skipped and a new vLLM process starts |
+| Resume when the driver version is different | The checkpoint is skipped and a new vLLM process starts. The `restore_failed` message is in `status_reason` and one email is sent |
 | Checkpoint or upload fails | Model returns to `ready` on the same GPU and answers correctly. Reason is in `status_reason`, one email is sent, billing continues |
 | Checkpoint fails and the model cannot be woken | New pod without restoring the saved state, then `ready` |
-| Restore fails | Resumes without restoring the saved state |
+| Restore fails | Resumes without restoring the saved state. The `restore_failed` message is in `status_reason` and one email is sent |
 | Two pause calls together | One pause, one billing event |
 | Two resume calls together | One GPU reservation, one billing event |
 | Pause a Bring your own model | `pause_not_supported`, the model keeps running and billing continues |
