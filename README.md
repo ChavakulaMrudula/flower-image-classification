@@ -111,7 +111,7 @@ flowchart LR
         direction LR
         subgraph API["Kubernetes API server"]
             direction TB
-            SJ["SnapshotJob"]:::dp
+            SJ["SnapshotJob CR"]:::dp
             LI["LLMInferenceService CR<br/>(model, vLLM settings,<br/>GPU claim template name)"]:::dp
         end
         KC["KServe controller"]:::dp
@@ -123,7 +123,7 @@ flowchart LR
             V3["vLLM asleep<br/>(weights and KV cache dropped)"]:::dp
             V4["CUDA checkpoint<br/>(CUDA memory to CPU,<br/>GPU detached)"]:::dp
             V5["gVisor checkpoint<br/>(vLLM process to node disk)"]:::dp
-            RC["vLLM pod and its ResourceClaim<br/>(holds the GPU)"]:::dp
+            RC["vLLM pod and its ResourceClaim"]:::dp
             AG -->|"5. pause vLLM"| V2
             V2 -->|"6. sleep level 2"| V3
             V3 -->|"7. lock and checkpoint"| V4
@@ -209,7 +209,9 @@ flowchart LR
 
     subgraph DP["Data Plane (DP - Regional Kubernetes Cluster)"]
         direction LR
-        SJ["SnapshotJob"]:::dp
+        subgraph API["Kubernetes API server"]
+            SJ["SnapshotJob CR"]:::dp
+        end
 
         subgraph Node["GPU node (pod and GPU are kept)"]
             direction TB
