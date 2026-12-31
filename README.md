@@ -112,8 +112,9 @@ flowchart LR
         subgraph API["Kubernetes API server"]
             direction TB
             SJ["SnapshotJob"]:::dp
-            LI["LLMInferenceService<br/>(KServe)"]:::dp
+            LI["LLMInferenceService CR<br/>(model, vLLM settings,<br/>GPU claim template name)"]:::dp
         end
+        KC["KServe controller"]:::dp
 
         subgraph Node["GPU node"]
             direction TB
@@ -122,6 +123,7 @@ flowchart LR
             V3["vLLM asleep<br/>(weights and KV cache dropped)"]:::dp
             V4["CUDA checkpoint<br/>(CUDA memory to CPU,<br/>GPU detached)"]:::dp
             V5["gVisor checkpoint<br/>(vLLM process to node disk)"]:::dp
+            RC["vLLM pod and its ResourceClaim<br/>(holds the GPU)"]:::dp
             AG -->|"5. pause vLLM"| V2
             V2 -->|"6. sleep level 2"| V3
             V3 -->|"7. lock and checkpoint"| V4
@@ -138,9 +140,10 @@ flowchart LR
     V5 -->|"9. compress and upload"| S3
     AG -->|"10. job Ready<br/>(location, size, sha256)"| SJ
     AS -->|"11. snapshot record ready,<br/>set stop annotation"| LI
-    LI -->|"12. delete pod,<br/>release GPU"| Node
-    AS -->|"13. pause event"| BS
-    AS -->|"14. status paused"| DB
+    LI -->|"12. controller watches,<br/>sees stop annotation"| KC
+    KC -->|"13. remove pod; its ResourceClaim<br/>is deleted, GPU released"| RC
+    AS -->|"14. pause event"| BS
+    AS -->|"15. status paused"| DB
 
     classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
     classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
@@ -336,7 +339,13 @@ flowchart LR
 
     subgraph DP["Data Plane (DP - Regional Kubernetes Cluster)"]
         direction LR
-        LI["LLMInferenceService<br/>(KServe)"]:::dp
+        subgraph API["Kubernetes API server"]
+            direction TB
+            LI["LLMInferenceService CR<br/>(model, vLLM settings,<br/>GPU claim template name)"]:::dp
+            CT["ResourceClaimTemplate<br/>(GPU type and count)"]:::dp
+            RC["ResourceClaim<br/>(the new GPU for this pod)"]:::dp
+        end
+        KC["KServe controller"]:::dp
 
         subgraph Node["GPU node (same GPU type)"]
             direction TB
@@ -345,10 +354,10 @@ flowchart LR
             R6["CUDA restore<br/>(attached to the new GPU)"]:::dp
             R7["Weights loaded<br/>(new empty KV cache)"]:::dp
             R8["vLLM pod Ready<br/>(test prompt passed)"]:::dp
-            R4 -->|"7. restore process"| R5
-            R5 -->|"8. restore and unlock<br/>(sr-agent)"| R6
-            R6 -->|"9. wake up and<br/>reload weights (sr-agent)"| R7
-            R7 -->|"11. resume vLLM (sr-agent)"| R8
+            R4 -->|"11. restore process"| R5
+            R5 -->|"12. restore and unlock<br/>(sr-agent)"| R6
+            R6 -->|"13. wake up and<br/>reload weights (sr-agent)"| R7
+            R7 -->|"15. resume vLLM (sr-agent)"| R8
         end
     end
 
@@ -357,14 +366,18 @@ flowchart LR
 
     U -->|"1. POST /resume"| AS
     AS -->|"2. check model is paused,<br/>status resuming,<br/>check credits and weights"| DB
-    AS -->|"3. reserve GPU<br/>(returns 202)"| INV
-    AS -->|"4. compare versions,<br/>remove stop annotation"| LI
-    LI -->|"5. create pod"| R4
-    S3C -->|"6. download checkpoint"| R4
-    S3W -->|"10. stream weights to GPU"| R7
-    R8 -->|"12. pod Ready"| AS
-    AS -->|"13. resume event"| BS
-    AS -->|"14. status ready"| DB
+    AS -->|"3. reserve GPU"| INV
+    AS -->|"4. update for the reserved GPU<br/>(returns 202)"| CT
+    AS -->|"5. compare versions,<br/>add restore details,<br/>remove stop annotation"| LI
+    LI -->|"6. controller watches,<br/>sees the change"| KC
+    KC -->|"7. create pod<br/>(through a Deployment)"| R4
+    CT -->|"8. Kubernetes creates<br/>the claim for the pod"| RC
+    RC -->|"9. GPU assigned"| R4
+    S3C -->|"10. download checkpoint"| R4
+    S3W -->|"14. stream weights to GPU"| R7
+    R8 -->|"16. pod Ready"| AS
+    AS -->|"17. resume event"| BS
+    AS -->|"18. status ready"| DB
 
     classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
     classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
@@ -373,7 +386,7 @@ flowchart LR
 ```
 
 1. **User request and validation:** The user calls `POST /resume`. `aimodels-service` checks that the model is `paused` and sets the status to `resuming`. If the same request is sent again, no second resume is started. It then checks that the organization has enough credits for one hour and that the model weights are still in S3 ([Checking the weights in S3](#checking-the-weights-in-s3)).
-2. **GPU reservation:** `aimodels-service` reserves a GPU of the same type and count in `inventory-service`, and updates the GPU claim and node selector to match. The model may get a different GPU than before. It then returns `202`. If a check in step 1 or 2 fails, the status goes back to `paused`, and the error is returned to the user.
+2. **GPU reservation:** `aimodels-service` reserves a GPU of the same type and count in `inventory-service`, and updates the `ResourceClaimTemplate` and node selector to match. Kubernetes creates the `ResourceClaim` for the new pod from this template. The model may get a different GPU than before. It then returns `202`. If a check in step 1 or 2 fails, the status goes back to `paused`, and the error is returned to the user.
 3. **Pod creation:** `aimodels-service` compares the gVisor class, driver version and image digest saved with the checkpoint with those of the new pod. If they match, it adds the restore annotation and the checkpoint volume. It then removes KServe's stop annotation, and KServe creates the pod from the same `LLMInferenceService` and template. The pod must have the same shape as before, because a checkpoint cannot be restored into a different one.
 4. **Checkpoint download:** The checkpoint CSI driver downloads the checkpoint from S3 to the node and verifies its `sha256`. The container cannot start before this is done.
 5. **gVisor restore:** gVisor restores the CPU memory and container files. The vLLM process is back, but it is still asleep and has no weights.
