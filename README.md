@@ -526,91 +526,6 @@ Changes in aimodels-service:
 
 **billing-service must be deployed before aimodels-service.** The current version drops the new events, so paused models would still be charged.
 
-### What has to be built
-
-| Component | Already does | Change |
-|---|---|---|
-| `sr-operator` | gVisor checkpoint and S3 upload | Call vLLM and `cuda-checkpoint` before the capture and after the restore. Support KServe pods: today a `SnapshotJob` can only point to a Sandbox |
-| Checkpoint CSI driver | Downloads and verifies a checkpoint before the container starts | Run on GPU nodes, with read access to the `aimodel-snapshots` bucket |
-| LLM template | vLLM 0.34 with the S3 loader | New version with the required settings (Appendix C), used only for deployments that opt in |
-| `aimodels-service` | Deploy, scale and delete | Accept and check `persist_model_state`, create the `SnapshotJob`, set the restore annotation and checkpoint volume, turn failure codes into messages, and send emails |
-| Console | Shows the deployment status | Add the opt-in to the deploy form, labelled "Enable pause and resume". Show `status_reason` as an error, and offer retry. Show pause and resume only for deployments that opted in |
-| Readiness | `/health` only | A pod being restored is not ready until the test prompt passes |
-| Pod restarts | - | A restarted pod restores the checkpoint again, so keep it while the deployment runs from it |
-| Database | - | `persist_model_state` column and `aimodel_snapshots` table (Appendix B) |
-
-### Security
-
-- **Block vLLM's internal endpoints.** Our route sends every path to vLLM, so with `VLLM_SERVER_DEV_MODE=1` a customer could call `/sleep` or `/collective_rpc`. The new template must not be used until the route allows only the public inference paths.
-- **Keep checkpoints private.** They contain process memory, which can include customer prompts and the S3 credentials in the pod's environment. They must not go in the public-read `validated-models` bucket.
-- **Delete checkpoints** when the deployment is deleted.
-
-## Alternatives Considered
-
-Sizes and speeds are from our PoC with a 7B model: 19 GB checkpoint with weights and 3.3 GB without, 20 MB/s upload and about 100 MB/s download. Times are calculated from them, using about 16 GB of weights.
-
-| Approach | Downloaded on resume | For | Against | Decision |
-|---|---|---|---|---|
-| **Checkpoint without weights** | 3.3 GB (33 s) + weights (160 s) | Skips the vLLM engine start. Can restore on another GPU | `sr-operator` work, new template, no CUDA graphs | Proposed |
-| **No checkpoint, new vLLM process on every resume** | weights (160 s) | Least to build. Works for every model with today's template | Does not keep the running vLLM process. Full engine start on every resume | Used only when a checkpoint cannot be restored |
-| **Checkpoint with weights** | 19 GB (190 s) | One download, KV cache could be kept | Upload takes about 950 s on every pause. Needs enough RAM to hold the GPU memory | Rejected |
-| **`runsc` with `--cuda-checkpoint-path`** | Same as proposed | gVisor runs the CUDA step itself | Restores only on the same physical GPU (`status=0x1f` on another card) | Rejected |
-| **Weights kept on the node** | 0 when resuming on the same node | Fastest | Works only on that node, and uses its disk | Rejected |
-| **Scale to 0 replicas** | - | Uses the existing scale path | Leaves the scheduler pod running and overwrites the replica count. Billing ignores 0 replicas | Rejected |
-| **Delete and recreate the `LLMInferenceService`** | - | No KServe feature needed | Must rebuild the whole spec. A failure in between loses the deployment | Rejected |
-
-## Compatibility and Migration
-
-Every API and schema change is an addition. Existing calls and fields keep their meaning.
-
-| Consumer | Effect |
-|---|---|
-| Deployments running today | No change. `persist_model_state` is `false` for them, so they cannot be paused. To use pause and resume, the user creates a new deployment and opts in |
-| billing-service, old version | Drops `pause` and `resume` events, so paused models would still be charged. **Deploy it first** |
-| aimodels-service, old version | Its reconciler would mark a `paused` model `failed`. Keep the pause API disabled by a config flag until every replica runs the new version |
-| Console and API clients | See three new `status` values and three new fields. Clients that handle only the old values must treat an unknown status as not ready |
-| `public-specs/aimodels.yaml` | Regenerated with the two new endpoints and the new deploy field |
-| Credit-based auto-stop in billing | Acts only on `ready` models, so paused models are not touched |
-
-**Rollout**
-
-1. Deploy billing-service with its migration.
-2. Deploy the `sr-operator` changes and the checkpoint CSI driver on GPU nodes, then the new LLM template.
-3. Deploy aimodels-service with its migration and the pause API disabled.
-4. Enable the pause API on staging, run the tests in Appendix E, then enable it in production.
-
-**Rollback:** disable the pause API, resume or delete every model in a new status, then roll back aimodels-service. The new columns can stay.
-
-## Risks and Trade-offs
-
-| Risk | Effect | Handling |
-|---|---|---|
-| CUDA graphs are turned off for users who opt in | Inference can be slower all the time, not only after a resume | It is off by default. Measure it and tell the user in the deploy form |
-| The template changes while a model is paused | The old checkpoint may not fit the new pod | A template in use is never edited or deleted. A change is released as a new template version (Appendix C) |
-| No GPU is free on resume | The customer cannot resume until one is | Clear error, the model stays `paused`. We do not hold a GPU for paused models |
-| Driver or gVisor is upgraded while paused | A checkpoint can be restored only with the versions it was taken with | Old gVisor versions stay installed, so the pod uses the saved one. If the driver is different, a new vLLM process starts without the saved state |
-| A checkpoint fails | The user cannot pause and keeps paying for the GPU | The model stays running and the user can try again. Failed pauses are counted by reason and alerted on |
-| S3 endpoint or credentials change while paused | Weight reload fails, because the old values are in the checkpoint | The model starts without restoring the saved state, with the new values |
-| Checkpoint storage grows | 3.3 GB per paused model, so 100 paused models use about 330 GB (calculated) | Delete checkpoints after a time limit (open question 1) |
-
-### Not proven yet
-
-Each part has worked in our PoC, but not all together. The PoC used vLLM 0.19 and pods outside KServe.
-
-| To prove | What we know today |
-|---|---|
-| Sleep level 2 with a manual CUDA checkpoint restores on **another GPU and another node** | The 3.3 GB test used `--cuda-checkpoint-path`, which works only on the same GPU. The manual method passed on another GPU, but with a 19 GB checkpoint and on the same node |
-| vLLM 0.34 can be checkpointed inside a KServe pod | Not tested |
-| `reload_weights` loads from S3 | Supported in the vLLM 0.34 code, not run on a GPU |
-| Inference speed with `--enforce-eager` and gVisor | Compare with today's template on the same model |
-
-**Limits of this design:** the checkpoint covers one replica. Several replicas would need one checkpoint and one restore per pod, so that is the first thing to change.
-
-## Open Questions
-
-1. **How long can a model stay paused?** AIRuntime keeps a stopped GPU instance for 7 days. *Proposal:* no limit on the pause, but delete the checkpoint after 7 days. Resume then starts the model without restoring the saved state.
-2. **Should a resumed model get today's price or the original one?** Metering uses the price from when the deployment was created. *Proposal:* keep that.
-
 ## Appendix A: APIs
 
 The pause and resume endpoints are asynchronous, return `202` with the existing `AIModelResponse`, and use the same roles as scale: organization owner or admin, project admin or member.
@@ -754,46 +669,15 @@ vLLM reads these only when it starts, so they must be set at **deploy**, not at 
 
 **Cost of these settings:** CUDA graphs make inference faster, so turning them off can lower speed for the whole life of the deployment, not only around a pause. That is why it is opt-in.
 
-## Appendix D: Reconciler Rules
+## Risks and Trade-offs
 
-The reconciler reads KServe's `Ready` condition, which is misleading around a pause. New rules:
+- **CUDA graphs are off, so inference can be slower.** This applies all the time to models that opt in, not only after a resume. The option is off by default, and the deploy form tells the user about it.
+- **The driver version can change while a model is paused.** A checkpoint can be restored only on a node with the same NVIDIA driver version. If the version is different, a new vLLM process starts without the saved state, and the user is told.
+- **If a checkpoint cannot be taken, the model cannot be paused.** The model keeps running and the user keeps paying for the GPU. A force stop option could solve this ([open question 3](#open-questions)).
+- **The S3 endpoint or credentials can change while a model is paused.** The old values are in the checkpoint, so loading the weights fails. The model then starts without restoring the saved state, with the new values.
 
-| Status | Rule |
-|---|---|
-| `pausing` | Ignore `Ready`: it can still be `True` from before the stop. Wait for the pods to go. If the `SnapshotJob` is `Failed` or times out, set `ready` only after the model answers a test prompt. If it does not, delete the pod so that KServe starts a new one |
-| `paused` | Ignore `Ready`: it is `False` with reason `Stopped`. Never mark the deployment `failed` |
-| `resuming` | `True` means `ready`. `False` means keep waiting, up to 30 minutes from `resume_requested_at` |
+## Open Questions
 
-The resume limit must use `resume_requested_at`, not the condition's own timestamp. That timestamp can be days old after a long pause, and using it would fail the resume at once.
-
-If the limit passes, the reconciler sets the stop annotation again, releases the reservation, returns the deployment to `paused` with a `status_reason`, and sends the email.
-
-On every sweep the reconciler also sets or removes the annotation to match the status in the database. In `pausing` it sets the annotation only after the checkpoint has succeeded. In `resuming` it removes the annotation only after the new GPU reservation is saved. If the service stopped before that, it moves the row back to `paused`. This repairs a pause or resume that was interrupted halfway.
-
-The endpoint URL stays in the database. KServe clears it from its own status while stopped, and the reconciler already ignores an empty value.
-
-## Appendix E: Tests
-
-| Test | Expected result |
-|---|---|
-| Pause a model that opted in | All pods and GPU claims are gone, status is `paused` |
-| Resume while another workload holds the old GPU | Runs on a different GPU, same endpoint URL |
-| Same prompt before and after, temperature 0 | Matching answers |
-| Pause for longer than 30 minutes, then resume | Not marked `failed` |
-| Remove one weight file, then resume | `model_weights_unavailable`, no GPU reserved |
-| Resume with no free GPU | Error, stays `paused` |
-| Resume that never becomes ready | Back to `paused`, GPU released, no charge |
-| Billing down during pause | Stays `pausing`, then completes. Charged only up to the pause request |
-| Pause, wait, delete | Paused time is not charged |
-| Pause and resume with `persist_model_state: true`, on one GPU and on several GPUs | Checkpoint is restored, weights are reloaded, answers are correct |
-| Pause with `persist_model_state: false` | `pause_not_supported`, the model keeps running and billing continues |
-| Deploy an image model with `persist_model_state: true` | `400`, no GPU reserved |
-| Scale to 2 replicas with `persist_model_state: true` | `400`, the model keeps running |
-| Release a new template version while a model is paused, then resume | The pod uses its original template and the checkpoint is restored |
-| Resume when the driver version is different | The checkpoint is skipped and a new vLLM process starts. The `restore_failed` message is in `status_reason` and one email is sent |
-| Checkpoint or upload fails | Model returns to `ready` on the same GPU and answers correctly. Reason is in `status_reason`, one email is sent, billing continues |
-| Checkpoint fails and the model cannot be woken | New pod without restoring the saved state, then `ready` |
-| Restore fails | Resumes without restoring the saved state. The `restore_failed` message is in `status_reason` and one email is sent |
-| Two pause calls together | One pause, one billing event |
-| Two resume calls together | One GPU reservation, one billing event |
-| Pause a Bring your own model | `pause_not_supported`, the model keeps running and billing continues |
+1. **How long can a model stay paused?** AIRuntime keeps a stopped GPU instance for 7 days. *Proposal:* no limit on the pause, but delete the checkpoint after 7 days. Resume then starts the model without restoring the saved state.
+2. **Should a resumed model get today's price or the original one?** Metering uses the price from when the deployment was created. *Proposal:* keep that.
+3. **Should we add a force stop option?** If a checkpoint cannot be taken, the user has no way to stop paying for the GPU except deleting the model. *Proposal:* add a force stop that does not take a checkpoint. It stops the model, releases the GPU and keeps the configuration and endpoint URL. The running state is lost, so the next resume starts a new vLLM process.
